@@ -1,0 +1,27 @@
+{
+  "server": {
+    "host": "0.0.0.0",
+    "port": 8090,
+    "token": "",
+    "advertise_ip": "",
+    "public_base_url": ""
+  },
+  "music_dir": "music",
+  "scan_extensions": [".mp3", ".flac", ".wav", ".m4a", ".ape", ".ogg", ".aac"],
+  "playlist_by_folder": true,
+  "ali_genie": {
+    "enabled": true,
+    "path": "/aligenie",
+    "default_reply": "好的，正在播放",
+    "not_found_reply": "没有找到这首歌，换一首试试"
+  },
+  "dlna": {
+    "discover_timeout": 4,
+    "prefer_keywords": ["天猫精灵", "精灵", "tmall", "aligenie"]
+  },
+  "yt_dlp": {
+    "enabled": false,
+    "executable": "yt-dlp",
+    "download_dir": "music/downloads"
+  }
+}

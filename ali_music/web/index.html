@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>天猫精灵本地音乐服务</title>
+<style>
+  :root{--bg:#0f1115;--card:#1a1d24;--line:#2a2e38;--fg:#e6e8ee;--sub:#9aa1b0;--acc:#ff6a3d;--ok:#37c978;--err:#ff5c5c}
+  *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
+  .wrap{max-width:1000px;margin:0 auto;padding:24px}
+  h1{font-size:22px;margin:0 0 4px}h1 span{color:var(--acc)}
+  .sub{color:var(--sub);font-size:13px;margin-bottom:20px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px}
+  .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  button,input,select{background:#222632;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:8px 12px;font:inherit}
+  button{cursor:pointer}button:hover{border-color:var(--acc)}button.primary{background:var(--acc);border-color:var(--acc);color:#fff}
+  input{flex:1;min-width:180px}
+  .status{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+  .stat{background:#222632;border-radius:8px;padding:10px 12px}
+  .stat .k{color:var(--sub);font-size:12px}.stat .v{font-size:15px;margin-top:2px;word-break:break-all}
+  .track{display:flex;justify-content:space-between;align-items:center;padding:9px 10px;border-bottom:1px solid var(--line)}
+  .track:last-child{border-bottom:0}.track:hover{background:#222632;cursor:pointer}
+  .track .t{font-weight:500}.track .m{color:var(--sub);font-size:12px}
+  .tag{color:var(--acc);font-size:12px}.ok{color:var(--ok)}.err{color:var(--err)}
+  #msg{position:fixed;right:20px;bottom:20px;background:#222632;border:1px solid var(--line);padding:10px 16px;border-radius:8px;display:none;max-width:360px}
+  code{background:#222632;padding:2px 6px;border-radius:4px;color:#ffd08a}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>天猫精灵<span>本地音乐服务</span></h1>
+  <div class="sub">对标 XiaoMusic · 本地曲库 + DLNA 推流 + AliGenie 语音点播</div>
+
+  <div class="card">
+    <div class="status" id="status"></div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="margin-bottom:12px">
+      <button class="primary" onclick="discover()">扫描音箱</button>
+      <select id="devSel" style="flex:1"></select>
+      <button onclick="selectDev()">选择</button>
+      <button onclick="rescan()">重扫曲库</button>
+    </div>
+    <div class="row">
+      <button onclick="ctl('play')">播放</button>
+      <button onclick="ctl('pause')">暂停</button>
+      <button onclick="ctl('stop')">停止</button>
+      <button onclick="ctl('next')">下一首</button>
+      <button onclick="ctl('prev')">上一首</button>
+      <input id="vol" type="number" min="0" max="100" value="50" style="max-width:90px" placeholder="音量">
+      <button onclick="setVol()">音量</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="margin-bottom:8px">
+      <input id="q" placeholder="搜索歌名或歌手，回车搜索" onkeydown="if(event.key==='Enter')loadTracks()">
+      <select id="plSel" onchange="loadTracks()" style="max-width:180px"><option value="">全部歌单</option></select>
+      <button class="primary" onclick="loadTracks()">搜索</button>
+    </div>
+    <div id="tracks"></div>
+  </div>
+
+  <div class="card">
+    <b>语音技能回调地址</b>
+    <div class="sub" style="margin:6px 0">填入天猫精灵开放平台技能的 HTTPS 服务地址（需内网穿透或公网域名）：</div>
+    <code id="cbUrl">-</code>
+  </div>
+</div>
+<div id="msg"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+function toast(t, bad){const m=$('msg');m.textContent=t;m.className=bad?'err':'ok';m.style.display='block';clearTimeout(m._t);m._t=setTimeout(()=>m.style.display='none',2600)}
+async function api(path, opt){const r=await fetch(path,opt);return r.json()}
+async function status(){const s=await api('/api/status');$('status').innerHTML=[
+  ['曲目数',s.tracks],['当前音箱',s.device?s.device.name:'未选择'],
+  ['正在播放',s.playing?'是':'否'],['音量',s.volume],
+  ['本机IP',s.ip],['音频地址模式',s.music_url_mode==='public'?'公网':'局域网'],
+  ['当前曲目',s.current?s.current.title:'-']
+].map(([k,v])=>`<div class="stat"><div class="k">${k}</div><div class="v">${v}</div></div>`).join('');
+  $('cbUrl').textContent=`http://${s.ip}:8090/aligenie`;
+}
+async function discover(){toast('正在扫描…');const r=await api('/api/devices');$('devSel').innerHTML=r.devices.map(d=>`<option value="${d.location}">${d.name} (${d.host})</option>`).join('');toast(`发现 ${r.devices.length} 台设备`)}
+async function selectDev(){const v=$('devSel').value;if(!v)return toast('请先扫描并选择设备',1);const r=await api('/api/device/select',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:v})});toast(r.msg,!r.ok);status()}
+async function rescan(){const r=await api('/api/rescan',{method:'POST'});toast(`已扫描 ${r.count} 首`);loadTracks();status()}
+async function ctl(a){const r=await api('/api/transport',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:a})});toast(r.msg,!r.ok);status()}
+async function setVol(){const r=await api('/api/volume',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({value:+$('vol').value})});toast(r.msg,!r.ok);status()}
+async function loadTracks(){const q=encodeURIComponent($('q').value),pl=encodeURIComponent($('plSel').value);const r=await api(`/api/tracks?q=${q}&playlist=${pl}`);$('tracks').innerHTML=r.tracks.map(t=>`<div class="track" onclick="play('${t.id}')"><div><div class="t">${t.title}</div><div class="m">${t.artist} · ${t.album}</div></div><span class="tag">播放 ▸</span></div>`).join('')||'<div class="m">无曲目，先把音乐文件放进 music 目录再点重扫</div>'}
+async function play(id){const r=await api('/api/play',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id})});toast(r.ok?`已推送：${r.track.title}`:r.msg,!r.ok);status()}
+async function playlists(){const r=await api('/api/playlists');$('plSel').innerHTML='<option value="">全部歌单</option>'+r.playlists.map(p=>`<option value="${p.name}">${p.name} (${p.count})</option>`).join('')}
+status();loadTracks();playlists();
+</script>
+</body>
+</html>

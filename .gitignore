@@ -1,0 +1,16 @@
+# 内部工作数据（不入库）
+.workbuddy/
+
+# Python 编译缓存
+__pycache__/
+*.py[cod]
+
+# 运行产物
+*.log
+ali_music/data/
+
+# 构建产物（由 node build.js 从源码重建，不入库）
+songloft-aligenie-plugin/dist/*.zip
+
+# 测试用静音音频（仅本地冒烟测试用，非曲库内容）
+ali_music/music/**/*.wav
