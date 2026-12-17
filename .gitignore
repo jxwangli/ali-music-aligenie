@@ -14,3 +14,8 @@ songloft-aligenie-plugin/dist/*.zip
 
 # 测试用静音音频（仅本地冒烟测试用，非曲库内容）
 ali_music/music/**/*.wav
+
+# 部署凭据：只保留 .example 模板，真实密钥文件/证书绝不入库
+deploy/sakurafrp/frpc.env
+deploy/sakurafrp/*.crt
+deploy/sakurafrp/*.key

@@ -1,0 +1,49 @@
+# ============================================================
+# frpc.toml —— frp 客户端配置（标准 frp v0.52+ 的 TOML 格式）
+#
+# 用途：把玩客云上的 Songloft 语音回调端口暴露成公网 HTTPS，
+#       供天猫精灵自定义技能回调（详见项目 README 第五章）。
+#
+# ⚠️ 兼容性必读（决定这个文件你能不能用）：
+#   1. 本文件是「标准 frp / 自建 frps」的 TOML 配置，从 v0.52.0 起支持。
+#   2. README 推荐的 SakuraFrp 官方 frpc 是 0.51.0-sakura 分支，
+#      只认 INI（frpc.ini），且官方主推 `-f 访问密钥:隧道ID`
+#      从服务端自动拉取配置，根本不需要手写配置文件。
+#      → 用 SakuraFrp 时：请直接用 frpc.service 的默认 ExecStart，
+#        本文件忽略即可（放着不影响）。
+#   3. 下方示例实现「公网 HTTPS → 内网 HTTP」，用 https2http 插件，
+#      需要自备一对域名证书；SakuraFrp 的免费自动 HTTPS
+#      由服务端下发证书，无需本文件。
+#
+# 所有「替换为…」都是占位符。真实密钥/证书不要提交到 git。
+# ============================================================
+
+# ---------- 服务端（frps）----------
+# 自建 frps 填它的 IP/域名；SakuraFrp 则由 -f 参数自动下发，无需填
+serverAddr = "替换为frps地址"
+serverPort = 7000
+
+# 认证：标准 frp 用 token；SakuraFrp 用「访问密钥」当 user
+user = "替换为用户名或访问密钥"
+# token = "替换为frp认证token"   # 自建 frps 且启用 token 时取消注释
+
+# ---------- 日志 ----------
+log.level = "info"
+log.maxDays = 3
+
+# ---------- 语音回调隧道 ----------
+# 公网 https://你的域名  →  本机 127.0.0.1:58091（Songloft）
+# 58091 是 README 里 Songloft 的默认端口，按实际改
+[[proxies]]
+name = "aligenie-callback"
+type = "https"
+customDomains = ["替换为你的域名"]
+
+# 把公网 HTTPS 解密成明文 HTTP 转发给内网的 Songloft
+[proxies.plugin]
+type = "https2http"
+localAddr = "127.0.0.1:58091"
+crtPath = "/etc/frp/替换为你的域名.crt"
+keyPath = "/etc/frp/替换为你的域名.key"
+hostHeaderRewrite = "127.0.0.1"
+requestHeaders.set.x-from-where = "frp"

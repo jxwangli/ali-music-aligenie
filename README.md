@@ -406,6 +406,30 @@ frpc -f <你的访问密钥>:<隧道ID>    # 后台运行写 systemd 自启
 ```
 Docker 若用 host 网络之外的模式，SSDP 发现音箱会失败——与 Songloft 本身的要求一致。
 
+**配套文件（已生成，在 `deploy/sakurafrp/`）**
+
+| 文件 | 作用 |
+|---|---|
+| `frpc.service` | systemd 自启单元；默认用 SakuraFrp 官方 `-f 访问密钥:隧道ID` 方式（服务端自动下发配置，无需手写配置文件），注释里附了 `-c frpc.toml` 的备选 ExecStart |
+| `frpc.env.example` | 环境变量模板；复制为 `/etc/frp/frpc.env` 填密钥与隧道 ID，权限 600，勿提交 git |
+| `frpc.toml` | 标准 frp v0.52+ 的 TOML 配置模板（公网 HTTPS → 内网 HTTP，https2http 插件）。**SakuraFrp 官方 frpc 是 0.51-sakura/INI 分支、不读 TOML，用它时走 `-f` 方式、忽略本文件** |
+
+玩客云落地命令（SakuraFrp 方式）：
+
+```bash
+mkdir -p /etc/frp
+cp deploy/sakurafrp/frpc.env.example /etc/frp/frpc.env
+chmod 600 /etc/frp/frpc.env
+# 编辑 /etc/frp/frpc.env，填入 NATFRP_TOKEN 与 NATFRP_TARGET
+cp deploy/sakurafrp/frpc.service /etc/systemd/system/frpc.service
+systemctl daemon-reload
+systemctl enable --now frpc
+systemctl status frpc
+journalctl -u frpc -f
+```
+
+改配置后 `systemctl restart frpc`。证书由 SakuraFrp 自动 HTTPS 下发，无需在玩客云放证书文件。
+
 **4）技能平台回调地址**：填 `https://<你的子域>.nyat.app/api/v1/jsplugin/aligenie-voice/callback`（publicPaths 已免 JWT，阿里云能直接 POST 到）。
 
 ## 5.3 认证文件探测（必过的一关）

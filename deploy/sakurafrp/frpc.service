@@ -1,0 +1,37 @@
+[Unit]
+Description=SakuraFrp frpc 隧道（天猫精灵语音回调）
+Documentation=https://doc.natfrp.com/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+
+# 访问密钥与隧道 ID 从 /etc/frp/frpc.env 读取，避免明文写在本文件里
+EnvironmentFile=/etc/frp/frpc.env
+
+# 没填密钥/隧道 ID 时直接报错退出，避免无限重启却查不到原因。
+# 用 $$ 转义：让变量由 shell 从环境读取，而非 systemd 展开进进程参数（避免密钥出现在命令行）
+ExecStartPre=/bin/sh -c 'test -n "$$NATFRP_TOKEN" && test -n "$$NATFRP_TARGET" || { echo "ERROR: 请在 /etc/frp/frpc.env 填好 NATFRP_TOKEN 与 NATFRP_TARGET"; exit 1; }'
+
+# 【方式一 · 默认推荐】SakuraFrp 官方方式：服务端自动下发配置。
+#   隧道的节点地址、端口、域名、自动 HTTPS 全在管理面板配好，
+#   frpc 启动后用访问密钥自己拉取，无需 frpc.toml / frpc.ini。
+ExecStart=/usr/local/bin/frpc -f ${NATFRP_TOKEN}:${NATFRP_TARGET}
+
+# 【方式二 · 备选】若你用的是支持 TOML 的 frpc（标准 frp v0.52+ /
+#   自建 frps），注释掉上面一行、启用下面一行，并先配好 /etc/frp/frpc.toml：
+# ExecStart=/usr/local/bin/frpc -c /etc/frp/frpc.toml
+
+# 掉线自动重连、异常自动拉起
+Restart=always
+RestartSec=5
+LimitNOFILE=65535
+
+# 日志走 journald：journalctl -u frpc -f
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=frpc
+
+[Install]
+WantedBy=multi-user.target
