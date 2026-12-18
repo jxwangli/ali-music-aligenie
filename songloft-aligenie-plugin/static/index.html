@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>天猫精灵语音点播 · 配置</title>
+<style>
+.wrap{max-width:560px;margin:0 auto;padding:8px 2px 24px}
+h1{font-size:19px;font-weight:500;margin:0 0 4px}
+.hint{color:var(--text-secondary,#646a73);font-size:12px;margin:0 0 20px;line-height:1.6}
+.card{background:var(--card-bg,var(--surface-container,#fff));border:1px solid var(--outline-variant,#e5e6eb);border-radius:12px;padding:20px;margin-bottom:16px}
+.row{margin-bottom:14px}
+label{display:block;font-size:13px;margin-bottom:6px}
+input[type=text],select{width:100%;height:38px;border:1px solid var(--outline-variant,#e5e6eb);border-radius:6px;padding:0 10px;font-size:14px;background:var(--surface,#fff);color:var(--text-primary,#1f2329);box-sizing:border-box}
+input:focus,select:focus{outline:none;border-color:var(--primary,#165dff)}
+.chk{display:flex;align-items:center;gap:8px}
+.chk label{margin:0}
+.sub{color:var(--text-secondary,#646a73);font-size:12px;margin-top:4px}
+.btns{display:flex;gap:10px;flex-wrap:wrap}
+button{height:38px;padding:0 18px;border:0;border-radius:6px;font-size:14px;cursor:pointer}
+.pri{background:var(--primary,#165dff);color:#fff}
+.ghost{background:var(--surface-container,#f2f3f5);color:var(--text-primary,#1f2329)}
+#msg{margin-top:14px;font-size:13px;min-height:20px}
+.ok{color:var(--success,#00b42a)}.err{color:var(--error,#f53f3f)}
+.hide{display:none}
+code{background:var(--surface-container,#f2f3f5);padding:1px 5px;border-radius:4px;font-size:12px}
+.src-row{border:1px solid var(--outline-variant,#e5e6eb);border-radius:8px;padding:10px;margin-bottom:8px}
+.src-row input[type=text]{height:32px;margin-bottom:6px}
+.src-row .mini{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12px}
+.src-row button{height:30px;padding:0 10px;font-size:12px}
+.src-row .s-name{font-weight:500}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>天猫精灵语音点播 · 配置</h1>
+  <p class="hint">从 Songloft 插件管理里打开本页即可配置，无需手填 token（登录态由宿主自动带入）。点选后保存；设置存在插件里，重启仍生效。</p>
+
+  <div class="card">
+    <div class="row chk">
+      <input type="checkbox" id="enable">
+      <label for="enable">本地没找到时，允许联网找歌（可选）</label>
+    </div>
+    <div class="row">
+      <label for="quality">音质</label>
+      <select id="quality">
+        <option value="320k">320k</option>
+        <option value="128k">128k</option>
+        <option value="flac">flac</option>
+      </select>
+    </div>
+    <div id="sourcesBox">
+      <div class="row">
+        <label>全网搜歌接口（可选）</label>
+        <div class="sub">不用手填地址：点一下自动检测已安装的音源插件，能搜到歌就自动加进来。</div>
+        <div class="btns" style="margin:8px 0">
+          <button type="button" class="ghost" id="detectBtn">自动检测已安装音源</button>
+        </div>
+        <div id="sourceList"></div>
+        <div class="mini" style="margin-top:6px">
+          <span id="sourceTestMsg" class="sub"></span>
+        </div>
+        <details id="customSource" style="margin-top:10px">
+          <summary class="sub">自定义接口（高级，一般不用）</summary>
+          <div class="sub" style="margin:8px 0">自建 topone 接口才需要手填；token 可留空。返回结果带 <code>source_data</code> 或 <code>url</code> 都能自动入库。</div>
+          <button type="button" class="ghost" id="addSourceBtn">+ 添加空白自定义源</button>
+        </details>
+      </div>
+    </div>
+    <div class="row">
+      <label for="notFound">找不到时的回复</label>
+      <input type="text" id="notFound" placeholder="没有找到这首歌">
+    </div>
+    <div class="btns">
+      <button class="pri" id="saveBtn">保存配置</button>
+      <button class="ghost" id="loadBtn">重新读取</button>
+    </div>
+    <div id="msg"></div>
+  </div>
+
+  <p class="hint">回调地址填：<code>/api/v1/jsplugin/aligenie-voice/callback</code>（免登录鉴权）。音频走内网，不进公网隧道。</p>
+</div>
+
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var SP = window.SongloftPlugin;
+  var CFG = '/api/v1/jsplugin/aligenie-voice/config';
+
+  function msg(t, ok) {
+    var e = $('msg');
+    e.textContent = t;
+    e.className = ok ? 'ok' : 'err';
+  }
+  function ready() {
+    if (!SP || typeof SP.apiPost !== 'function') {
+      msg('宿主 API 未就绪：请在 Songloft 客户端/网页内打开本插件页（不要在独立浏览器里直接开链接）。', false);
+      return false;
+    }
+    return true;
+  }
+  var SOURCES = [];
+  function esc(v) {
+    return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+  }
+  function renderSources() {
+    var box = $('sourceList');
+    box.innerHTML = '';
+    SOURCES.forEach(function (s, i) {
+      var row = document.createElement('div');
+      row.className = 'src-row';
+      row.innerHTML =
+        '<input type="text" class="s-name" placeholder="名称" value="' + esc(s.name) + '">' +
+        '<input type="text" class="s-url" placeholder="/api/v1/jsplugin/xxx/api/search/topone 或 http://..." value="' + esc(s.url) + '">' +
+        '<input type="text" class="s-token" placeholder="token（可选，留空用插件登录态）" value="' + esc(s.token) + '">' +
+        '<div class="mini"><label><input type="checkbox" class="s-enabled" ' + (s.enabled !== false ? 'checked' : '') + '> 启用</label>' +
+        '<button type="button" class="ghost s-test" data-i="' + i + '">测试</button>' +
+        '<button type="button" class="ghost s-del" data-i="' + i + '">删除</button></div>';
+      box.appendChild(row);
+    });
+  }
+  function readSources() {
+    var rows = $('sourceList').querySelectorAll('.src-row');
+    var out = [];
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i];
+      out.push({
+        id: (SOURCES[i] && SOURCES[i].id) || '',
+        name: r.querySelector('.s-name').value.trim(),
+        url: r.querySelector('.s-url').value.trim(),
+        token: r.querySelector('.s-token').value.trim(),
+        enabled: !!r.querySelector('.s-enabled').checked,
+        pluginPath: (SOURCES[i] && SOURCES[i].pluginPath) || ''
+      });
+    }
+    return out;
+  }
+  function fill(c) {
+    $('enable').checked = !!c.enableOnlineSearch;
+    $('quality').value = c.onlineQuality || '320k';
+    $('notFound').value = c.notFoundReply || '没有找到这首歌';
+    SOURCES = Array.isArray(c.onlineSources) ? c.onlineSources.slice() : [];
+    renderSources();
+  }
+  function current() {
+    return {
+      enableOnlineSearch: $('enable').checked,
+      onlineQuality: $('quality').value,
+      onlineSources: readSources(),
+      notFoundReply: $('notFound').value
+    };
+  }
+
+  $('detectBtn').addEventListener('click', function () {
+    if (!ready()) return;
+    $('sourceTestMsg').textContent = '检测中…';
+    SP.apiPost('/api/v1/jsplugin/aligenie-voice/search-providers/detect', { keyword: '晴天' }).then(function (d) {
+      if (!d || !d.success) {
+        $('sourceTestMsg').textContent = '检测失败：' + (d && d.error || '未知错误');
+        return;
+      }
+      SOURCES = readSources();
+      var added = 0;
+      (d.data && d.data.sources || []).forEach(function (s) {
+        var exists = SOURCES.some(function (old) { return old.url === s.url; });
+        if (exists) return;
+        SOURCES.push({
+          id: s.id || '', name: s.name || '检测到的源', url: s.url,
+          token: '', enabled: true, pluginPath: s.pluginPath || ''
+        });
+        added++;
+      });
+      renderSources();
+      if (added) {
+        $('sourceTestMsg').textContent = '检测到 ' + added + ' 个可用源，点“保存配置”后生效。';
+      } else {
+        $('sourceTestMsg').textContent = '没检测到可用源：请确认音源插件已安装并可用，或用下方自定义接口。';
+      }
+    }).catch(function (err) {
+      $('sourceTestMsg').textContent = '检测出错：' + (err && err.message || err);
+    });
+  });
+
+  $('addSourceBtn').addEventListener('click', function () {
+    SOURCES = readSources();
+    SOURCES.push({ id: '', name: '', url: '', token: '', enabled: true });
+    renderSources();
+  });
+  $('sourceList').addEventListener('click', function (e) {
+    var btn = e.target;
+    SOURCES = readSources();
+    var i = Number(btn.getAttribute('data-i'));
+    if (btn.className.indexOf('s-del') >= 0) {
+      SOURCES.splice(i, 1);
+      renderSources();
+      return;
+    }
+    if (btn.className.indexOf('s-test') >= 0) {
+      if (!ready()) return;
+      var s = SOURCES[i] || {};
+      $('sourceTestMsg').textContent = '测试中…';
+      SP.apiPost('/api/v1/jsplugin/aligenie-voice/search-providers/test', {
+        url: s.url, token: s.token, keyword: '晴天'
+      }).then(function (d) {
+        if (d && d.success) {
+          var first = d.data && d.data.first;
+          $('sourceTestMsg').textContent = '命中 ' + (d.data ? d.data.count : 0) + ' 首' + (first ? '：' + first.title : '');
+        } else {
+          $('sourceTestMsg').textContent = '测试失败：' + (d && d.error || '未知错误');
+        }
+      }).catch(function (err) {
+        $('sourceTestMsg').textContent = '测试出错：' + (err && err.message || err);
+      });
+    }
+  });
+
+  $('loadBtn').addEventListener('click', function () {
+    if (!ready()) return;
+    SP.apiGet(CFG).then(function (c) {
+      fill(c || {});
+      msg('已读取当前配置', true);
+    }).catch(function (e) {
+      msg('读取失败：' + (e && e.message || e), false);
+    });
+  });
+
+  $('saveBtn').addEventListener('click', function () {
+    if (!ready()) return;
+    SP.apiPost(CFG, current()).then(function (d) {
+      if (d && d.success) {
+        msg('保存成功，配置已生效', true);
+        if (d.config && Array.isArray(d.config.onlineSources)) {
+          SOURCES = d.config.onlineSources.slice();
+          renderSources();
+        }
+      } else msg('保存失败：' + (d && d.error || '未知错误'), false);
+    }).catch(function (e) {
+      msg('保存出错：' + (e && e.message || e), false);
+    });
+  });
+
+  // 首次进入自动读取现有配置
+  if (ready()) {
+    SP.apiGet(CFG).then(function (c) {
+      if (c) fill(c);
+    }).catch(function () {});
+  }
+})();
+</script>
+</body>
+</html>

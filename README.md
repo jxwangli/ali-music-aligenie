@@ -1,455 +1,315 @@
-# 天猫精灵语音点播本地曲库 · 项目总说明
+# 天猫精灵语音点播本地曲库 · 项目说明
 
-目标：让天猫精灵播放自己的音乐（本地曲库 + 在线搜歌），绕开平台会员限制，对标小爱音箱的 XiaoMusic / Songloft。
+目标：让天猫精灵播放自己的音乐（本地曲库 + 在线搜歌），绕开平台会员限制，对标小爱 XiaoMusic / Songloft。
 
-本文件是**唯一入口说明**，合并了原先分散的插件说明、技能配置清单和早期原型说明。
+## 快速结论
 
-## 结论先行
-
-- **最终方案**：`songloft-aligenie-plugin/` —— 天猫精灵自定义技能回调 → Songloft 插件 → 搜歌 → 音频 URL 给音箱拉流。协议层已本地跑通（**26 + 6 项全过**）。
-- **早期原型**：`ali_music/` —— 独立的零依赖 Python 服务，用于快速验证，可继续用但非推荐长期方案。
-- **不变的边界**：天猫精灵平台封闭，语音入口仍需**实名开发者账号 + 公网 HTTPS 回调**；本地曲库与音频流走内网。这一点换任何后端都绕不开。
+- **最终方案**：`songloft-aligenie-plugin/` —— 天猫精灵技能回调 → Songloft 插件 → 搜歌 → 音频 URL 给音箱拉流。协议层已本地验证（48 + 7 项全过）。
+- **可选原型**：`ali_music/` —— 独立零依赖 Python 服务，仅在需要免 Songloft 的局域网 DLNA 推流时用（第三章）。
+- **平台边界**：语音入口需**实名开发者账号 + 公网 HTTPS 回调**；曲库与音频流走内网。这点换任何后端都绕不开。
 
 ---
 
-# 一、最终方案：aligenie-voice 插件
+# 一、aligenie-voice 插件
 
 目录：`songloft-aligenie-plugin/`
 
-## 1.1 它做什么
+## 1.1 工作流程
 
 ```
-天猫精灵说"小曲库 播放七里香"
-   → 阿里云 ASR/NLP → HTTPS 回调 /api/v1/jsplugin/aligenie-voice/callback（免 JWT）
-   → 插件解析意图/槽位 → songloft.songs.search("七里香")
-   → 本地没命中且开启在线兜底 → LXMusic 搜歌 → /api/v1/songs/remote 入库拿 id
-   → 返回 RESULT_MUSIC + 音频URL（局域网地址 + /api/v1/songs/{id}/play?access_token=...）
-   → 音箱同网段直连拉流播放（宿主 play 端点自带 Range）
+说"小曲库 播放七里香"
+  → 阿里云 ASR/NLP → HTTPS 回调 /api/v1/jsplugin/aligenie-voice/callback（免 JWT）
+  → 插件解析原话 utterance 抠出歌名 → songloft.songs.search("七里香")
+  → 本地未命中且开启在线兜底 → 统一在线搜索源 + /api/v1/songs/remote 入库拿 id
+  → 返回 RESULT_MUSIC + 内网音频 URL
+  → 音箱同网段直连拉流播放
 ```
 
-- 点播：**播放 {歌名}**（槽位 `song`，dict/list 两种格式都支持）
-- 播控：下一首 / 上一首 / 暂停 / 停止 / 音量调到 N（走宿主 media-players API）
-- **在线兜底**：本地未命中时可自动走 LXMusic 在线搜歌 + remote 入库（默认关闭，需显式开启）
-- 音频走内网，不上传任何音乐到云端
+- 点播：`播放 {歌名}`；播控：下一首 / 上一首 / 暂停 / 停止 / 音量调到 N（走宿主 media-players）
+- 在线兜底默认关闭，需显式开启；音频走内网，不上传音乐
 
 ## 1.2 安装
 
-> 仓库不含二进制成品包。先在 `songloft-aligenie-plugin/` 执行 `node build.js`
-> 生成 `dist/aligenie-voice.jsplugin.zip`（源码与官方 hash 算法齐全，产出与发布版一致）。
+> 仓库不含二进制成品。先在 `songloft-aligenie-plugin/` 执行 `node build.js` 生成 `dist/aligenie-voice.jsplugin.zip`。
 
-1. Songloft 管理页 → 插件 → 上传 `songloft-aligenie-plugin/dist/aligenie-voice.jsplugin.zip`
-   （或把 zip 放进服务器 `data/jsplugins/` 目录，重启自动扫描）
-2. 启用插件。确认曲库已扫描（`songs.read` 权限用于搜歌）。
-3. 验证后端就绪：浏览器打开 `http://<Songloft地址>/api/v1/jsplugin/aligenie-voice/health`
-   应返回 `{"ok":true,"plugin":"aligenie-voice","ready":true}`。
+1. Songloft 管理页 → 插件 → 上传该 zip（或放进服务器 `data/jsplugins/` 重启自动扫描）
+2. 启用插件，确认曲库已扫描（`songs.read` 权限用于搜歌）
+3. 验证：`http://<Songloft地址>/api/v1/jsplugin/aligenie-voice/health` 返回 `{"ok":true,"plugin":"aligenie-voice","ready":true}`
 
-### 开启在线搜歌兜底（可选，说库里没有的歌）
+**在线搜歌兜底（可选）**：本地未命中时才触发。在线搜歌不再分引擎，只保留一个概念：**全网搜歌接口**。配置页点「自动检测已安装音源」，插件会探测常见音源插件（当前为 LXMusic / yt-dlp），能搜到歌就自动加入列表；不用手填常用源地址。旧配置会自动迁移成一条默认搜索源。
 
-默认只播本地曲库。要像小爱语音助手那样"说歌名自动全网搜"，需先装好 **LXMusic 插件**（并确保其音源可用），再写插件配置：
+**推荐用插件内置配置页**（点选保存，不用手敲 JSON、不用填 token）：
+
+在 Songloft 客户端/网页的**插件管理里点开本插件的页面**（配置页是插件自带的 `static/index.html`，随插件一起安装）。如果要播全网歌，勾选开关 → 点「自动检测已安装音源」→ 点「保存配置」即可。每行还能删除/停用/测试；只有自建 topone 接口才需要展开「自定义接口」。登录态由宿主自动注入（`SongloftPlugin.apiGet/apiPost`），**不用手填 token、不用记 token**——这就是"装上插件在插件里操作"的形态。
+
+> 若用旧链接 `/api/v1/jsplugin/aligenie-voice/setup` 进入，会自动 302 跳到这个静态页。独立浏览器直接开静态页会因无宿主注入而提示"请在插件内打开"——属正常，回插件管理里点开即可。
+
+等价的 curl（不用页面时）：
 
 ```bash
 POST /api/v1/jsplugin/aligenie-voice/config
 {
-  "enableOnlineSearch": true,   # 开启兜底
-  "onlineSource": "wy",         # 音源：wy网易云 / tx QQ / kg酷狗 / kw酷我 / mg咪咕
-  "onlineQuality": "320k"       # 目标音质
+  "enableOnlineSearch": true,
+  "onlineQuality": "320k",
+  "onlineSources": [
+    {
+      "name": "我的在线源",
+      "url": "/api/v1/jsplugin/ytdlp/api/search/topone",
+      "token": "",
+      "enabled": true
+    }
+  ]
 }
 ```
 
-链路与小爱语音助手完全一致：`POST /api/v1/jsplugin/lxmusic/api/search` 搜歌 →
-`POST /api/v1/songs/remote` 入库拿 id → 用宿主 `/play` 端点播放。差别只在入口（AliGenie 回调）
-和出口（RESULT_MUSIC），这两端不依赖小爱。清单已加 `net` 权限。
+| 字段 | 说明 |
+|---|---|
+| `enableOnlineSearch` | 是否开启在线兜底；默认 `false` |
+| `onlineQuality` | 传给搜索源的音质提示：`320k`（默认，与官方 MIoT 一致）/ `128k` / `flac`；天猫精灵建议 320k 或 128k，flac 可能播不出 |
+| `onlineSources` | 搜索源数组，每项 `{id, name, url, token, enabled}`，按上下顺序优先，命中即停 |
+| `notFoundReply` | 本地和在线都没找到时的回复 |
 
-## 1.3 目录结构
+官方 topone 契约（已按 Songloft 插件指南核对）：请求 `POST {keyword, quality, source_id?, page?, page_size?}`；成功返回 `{code:0, msg, data:{title, artist, url?, plugin_entry_path?, source_data?, dedup_key?, ...}}`；未命中返回 `code != 0, data:null`。每个源先带 `X-Songloft-Resolve-Url: false` 请求（优先拿 `source_data`）；若源不支持、返回空，再不带该头重试一次拿直链。因此你**不需要选入库模式**：结果带 `source_data` 就 plugin 入库，带 `url` 就直链入库。所有请求都带 `X-Fetch-Timeout-Ms: 6000`，源 token 优先，否则用插件登录态。
+
+配置页里每行可点「测试」（只回命中数和首条歌名，不把 token 回显到页面）；token 留空则用插件登录态。自动检测端点是 `/api/v1/jsplugin/aligenie-voice/search-providers/detect`，只探测常见音源路径并回可用源，不回显宿主 token。搜索源最终都走 `/api/v1/songs/remote` 入库 → 宿主 `/play`。
+
+## 1.3 目录与验证
 
 ```
 songloft-aligenie-plugin/
-├── plugin.json          # 清单：entryPath / permissions / publicPaths / 双 hash
-├── main.js              # 插件入口（QuickJS 直接跑，UMD 导出便于测试）
-├── src/main.js          # 源码（与 main.js 同步）
-├── build.js             # 零依赖打包脚本（复刻官方 hash 算法）
-├── dist/
-│   └── aligenie-voice.jsplugin.zip   # 可安装成品
-└── test/
-    ├── mock-host.js     # 模拟 Songloft 宿主 API（含 LXMusic/remote 端点）
-    ├── verify.js        # 协议层验证（26 项）
-    └── route-sim.js     # publicPaths 免JWT路由验证（6 项）
+├── plugin.json       # 清单：entryPath / permissions / publicPaths / 双 hash
+├── main.js           # 插件入口（QuickJS，UMD 导出便于测试）
+├── src/main.js       # 源码（与 main.js 同步）
+├── build.js          # 零依赖打包（复刻官方 hash 算法）
+├── static/index.html # 插件内置配置页（宿主托管，免手填 token）
+├── dist/aligenie-voice.jsplugin.zip
+└── test/{mock-host.js, verify.js, route-sim.js}
 ```
-
-## 1.4 本地验证（无需安装 Songloft）
 
 ```bash
 cd songloft-aligenie-plugin
-node test/verify.js      # 协议层：解析/点播/播控/异常/在线兜底/config/清单，26 PASS
-node test/route-sim.js   # 免JWT路由：publicPaths 生成与隔离，6 PASS
-node build.js            # 重新打包（改 main.js 后执行）
+node test/verify.js      # 协议层 48 PASS
+node test/route-sim.js   # 免JWT路由 7 PASS
+node build.js            # 改 main.js 后重新打包
 ```
 
-**验证数据（2026-12-17 实测）**
+验证覆盖：本地点播、官方 `slotEntities` / `utterance` 解析、统一在线搜索源（旧配置迁移、按序命中、token、source_data/直链自动入库、无头重试）、播控、config 持久化、异常返回、publicPaths 隔离。
 
-- 协议层 26/26 PASS：
-  - 本地点播：七里香→id1、江南→id2、海阔天空→id3；下一首/音量30 回复正确
-  - 在线兜底：本地无「晴天」→ LXMusic 搜到 → `/api/v1/songs/remote` 入库 → 用新 id 900001 播放；链路确实调用两个宿主端点、关闭时不误触发、在线也无结果时友好提示、第二首 id 递增
-  - config 路由：GET 默认关闭、POST 即时生效并持久化
-  - 异常：非法 JSON / GET 误用 / 未知路径 / 搜不到歌 均按协议返回；清单声明校验通过
-- 音频 URL 样例：`http://192.168.20.173:58091/songloft/api/v1/songs/1/play?access_token=<JWT>`
-- 免JWT路由 6/6 PASS：回调路径命中、子路径命中、`/config` 仍需 JWT、其它插件与普通 API 不误放行
-- 打包：entryHash / zipHash 已回填，zip 内 `plugin.json` + `main.js` 根级，CRC 校验无损
+## 1.4 局限
 
-## 1.5 局限
-
-- 在线兜底依赖 **LXMusic 插件**已安装且音源可用；音源直链失效时由宿主 source/resolver 重解析，仍可能受反爬影响
-- 歌名需能被 ASR 准确识别；生僻字/外文名建议在平台给 `song` 槽位配同义词
-- 语音入口仍需实名开发者账号 + 公网 HTTPS 回调（在线兜底解决的是"库里没有歌"，不是"免公网"）
+- 在线兜底依赖配置页里填写的搜索源可用；音源直链失效时受反爬影响
+- 意图需命中 `play_music` 平台才回调；语料/模型没训练好则收不到请求
+- 语音入口仍需实名开发者账号 + 公网 HTTPS 回调
 
 ---
 
-# 二、天猫精灵技能平台配置清单
+# 二、天猫精灵技能平台配置（照着做）
 
-照着逐项填平台即可。所有「意图标识」「参数名」都与插件协议层严格对齐，不要随意改名。
-平台入口：`https://iap.aligenie.com/` → 应用内容接入 → 技能应用平台 → 创建新技能。
+从上往下走一遍即可：2.1 准备 → 2.2 建技能 → 2.3 配后端 → 2.4 配语音模型 → 2.5 训练 → 2.6 测试。所有「意图标识」「参数名」与插件协议严格对齐，**别改名**。
 
-## 2.1 两条铁律（决定成败）
+## 2.1 准备：账号与实名
 
-1. **点播有兜底容错**：只要槽位带出歌名，即使意图名填错，插件也会拿去搜歌播放。
-2. **播控没有容错**：下一首/上一首/暂停/停止/音量这 5 个意图，意图标识必须与下表**完全一致**，否则会被当成点播，去搜一首叫「下一首」的歌。
+用**天猫精灵 App 绑定的那个淘宝账号**登录 `https://iap.aligenie.com/`（也可从 `https://www.aligenie.com/` → 技能应用接入 → 查看详情 进入），首次登录需签协议、完成实名认证（个人实名即可）。打不开时：关代理 / VPN 走国内直连，换无痕窗口，或从主站进。
 
-## 2.2 选技能类型（决定要不要调用词）
+## 2.2 创建技能
 
-| 方案 | 类型 | 调用词 | 说明 |
-|---|---|---|---|
-| **A（首选）** | 个人技能（私域分享） | 可选「无调用词」 | 直接喊「播放七里香」，最接近 XiaoMusic。2026 年平台新能力，仍在内测；无调用词技能仅能在自有音箱使用、不能分享他人 |
-| **B（稳妥）** | 自定义技能（从空白创建） | 必须带独特调用词 | 规则成熟，口令多一层前缀 |
-| C（不推荐） | 音频内容技能 | 有调用词 | 只能播手动上传的音频，说歌名点不了指定曲 |
+页面：技能应用平台 → 创建技能。
 
-创建要点：分发权限勾「精灵音箱」；后端服务选「自建 Web Service」；收费选免费。若账号里没有「个人技能」入口或看不到「无调用词」选项，退回 B 方案。
+| 配置项       | 填写值                      | 备注                      |
+| --------- | ------------------------ | ----------------------- |
+| 技能类型      | 个人技能（有就选）/ 自定义技能 → 从空白创建 | 个人技能可无调用词，最接近 XiaoMusic |
+| 技能名称      | `我的曲库`                   | 任意                      |
+| 调用词       | `我的曲库`；个人技能可留空           | 全网唯一，不能用「播放」            |
+| 分发渠道 / 设备 | 勾「精灵音箱」                  |                         |
+| 后端服务      | 自建 Web Service           |                         |
+| 收费        | 免费                       |                         |
 
-### 调用词候选（B 方案用，别用「播放」）
+**调用词规则**：结构是 `<动词><调用词>`，「播放」是动词不是调用词；调用词全网唯一、发音相同也算重复。候选：`我的曲库`（首选）、`本地音乐`、`私人歌单`、`小曲库`、`家藏音乐`。用常用字、不生造、不撞歌名 / 节目名（踩坑：「苗苗点播」被音乐应用截走，「魔法少女」被同名节目接走）。个人技能仅限自有音箱，不能分享。
 
-官方规则：短语结构是 `<动词><调用词>`，「播放」是动词不是调用词；调用词全网唯一、发音相同也算重复，不能撞歌名/节目名。
+## 2.3 配后端服务
 
-| 候选 | 口令形态 | 说明 |
-|---|---|---|
-| **我的曲库** | 天猫精灵，我的曲库 播放七里香 | 首选，常用字、无歧义、不撞节目 |
-| 本地音乐 | 天猫精灵，本地音乐 播放七里香 | 直观，略通用 |
-| 私人歌单 | 天猫精灵，私人歌单 播放七里香 | 个人特征强 |
-| 小曲库 | 天猫精灵，小曲库 播放七里香 | 短、好识别 |
-| 家藏音乐 | 天猫精灵，家藏音乐 播放七里香 | 撞名概率小 |
+页面：技能详情 → 后端服务。
 
-真实踩坑：「苗苗点播」被音乐应用当点歌截走；「魔法少女」被内置同名节目接走；「狐伊丝」被 ASR 听成「福利斯」。**用常用字、不生造、不撞名**。
+| 配置项        | 填写值                                                               | 备注                             |
+| ---------- | ----------------------------------------------------------------- | ------------------------------ |
+| 服务 URL     | `https://<你的子域>.nyat.app/api/v1/jsplugin/aligenie-voice/callback` | `<你的子域>` 见第五章；公网回调             |
+| 请求方法       | POST                                                              | `/callback` 只收 POST，GET 返回 405 |
+| 自定义 Header | 留空                                                                | `publicPaths` 已免 JWT           |
+| 认证文件       | 平台下载的 `xxxxxx.txt`，放域名根目录                                         | 平台用 HEAD 拉，须返回 200             |
 
-## 2.3 配实体（歌名槽位的词典）
+**认证文件最容易卡住，先做**：下载 `xxxxxx.txt` → 放到 `https://你的域名/<文件名>` 能返回全文且 HEAD 200（文件名一字不差）→ 推荐在反向代理层直接返回该静态 txt，或让隧道临时指向能返回 txt 的静态服务，验证通过再切回 Songloft（详见 5.3）→ 域名需备案，未备案可用 `http://公网IP/路径` 试。
 
-路径：语音交互模型 → 实体 → 创建实体。
+**分工**：回调必须公网（阿里云主动访问你）；音频走内网——插件返回 `http://<内网IP>/api/v1/songs/<id>/play?access_token=...`，音箱同网段自拉。
 
-| 实体名称 | 实体标识 | 类型 | 用途 |
-|---|---|---|---|
-| 歌曲 | `song` | 自定义 | 歌名槽位，插件从 `slots.song` 取值 |
+## 2.4 配语音交互模型
 
-实体值三种填法（从优到次）：
+页面：语音交互模型。依次配实体、意图、参数与语料。
 
-1. **批量导入全部曲库歌名**（推荐）：实体详情页 → 批量添加 → 导入 CSV，把自己曲库里的歌名整理进去。自有库可控，最准
-2. **算法推荐**：详情页 → 算法推荐 → 勾选「歌曲/歌手/专辑」导入，覆盖广但可能带入库里没有的歌
-3. **手工添加**：一次最多 20 个，空格分隔后回车
+### 2.4.1 实体
 
-**同义词必配**（ASR 常听错歌名）：如 `七里香;七里香周杰伦`、`海阔天空;海阔天空beyond`。平台模板为 `实体值;同义词`（GBK 编码，分号分隔）。
+| 实体名称 | 类型  | 标识              | 怎么加          | 实体值                 |
+| ---- | --- | --------------- | ------------ | ------------------- |
+| 歌曲   | 自定义 | `song`          | 自己创建         | 常用歌名 CSV（可选，GBK 分号） |
+| 任意数字 | 公共  | `sys.anyNumber` | 点「引用公共实体」开开关 | 平台自带，无需填            |
 
-> 平台的公共实体主要是 `sys.date`/`sys.time`/`sys.location`/`sys.anyNumber` 等通用项，**没有稳定可用的中文歌曲公共实体**，所以自建 `song` 实体是正路。
+`sys.anyNumber` 在「实体」页点「引用公共实体」打开开关即可。`song` 自己创建后填实体值：只导常用歌名即可（不必穷举），生僻字配同义词如 `七里香;七里香周杰伦`，格式 `实体值;同义词`（GBK、分号）。歌名不导实体也能点播（原话 `utterance` 兜底），但**音量参数必须关联数字实体**，否则「音量调到30」解析不出 30。语料若用「百分之」，可再引用 `sys.precentage`。
 
-## 2.4 建意图（6 个，标识照抄，别改中文）
+### 2.4.2 意图（6 个）
 
-路径：语音交互模型 → 意图 → 创建意图。
+页面：语音交互模型 → 意图 → 创建意图。
 
-| 意图名称（随意） | 意图标识（必须照抄） | 默认意图 | 参数 |
-|---|---|---|---|
-| 播放歌曲 | `play_music` | 否 | `song` |
-| 下一首 | `next` | 否 | 无 |
-| 上一首 | `prev` | 否 | 无 |
-| 暂停 | `pause` | 否 | 无 |
-| 停止 | `stop` | 否 | 无 |
-| 音量 | `volume` | 否 | `volume` |
+| 意图名称（任意） | 意图标识（必须照抄）   | 关联参数     |
+| -------- | ------------ | -------- |
+| 播放歌曲     | `play_music` | `song`   |
+| 下一首      | `next`       | 无        |
+| 上一首      | `prev`       | 无        |
+| 暂停       | `pause`      | 无        |
+| 停止       | `stop`       | 无        |
+| 音量       | `volume`     | `volume` |
 
-> 插件实际识别的别名（填错标识时这些也能命中）：点播 `play`/`play_music`/`播放`/`播放歌曲`/`播放音乐`；下一首 `next`/`next_track`/`下一首`/`切歌`；上一首 `prev`/`previous`/`上一首`；暂停 `pause`/`暂停`；停止 `stop`/`停止`；音量 `volume`/`音量`/`SetVolume`。**照抄上表最稳。**
+**两条铁律**：① 点播有兜底——歌名带出即可，意图名填错也能搜歌播；② 播控无容错——这 5 个播控标识必须照抄，否则会被当成点播去搜一首叫「下一首」的歌。插件也认别名（`play`/`播放`、`next_track`/`切歌`、`previous`、`SetVolume`），但照抄最稳。
 
-## 2.5 配语料（复制即可，模板式 `@{}` 语法）
+### 2.4.3 参数与语料
 
-语料类型选「模板式」，关键词用 `@{参数名}` 占位。大批量走「批量导入」：CSV 为 GBK 编码、分号分隔。
+**都在「意图编辑页」里**：语音交互模型 → 意图 → 点某意图的「编辑」，同一个页面上半区是「单轮对话表达」（语料）、下半区是「参数」。先建参数，模板语料才能用 `@{参数名}` 引用。
 
-⚠️ **网页里手打 `{}` 只会被当普通文字，不会生成槽位**——这是最常见的翻车点，宁可走批量导入。
+| 意图           | 参数名      | 关联实体                  | 必选 | 默认值 / 追问   | 语料类型 | 语料内容                                                                                 |
+| ------------ | -------- | --------------------- | -- | ---------- | ---- | ------------------------------------------------------------------------------------ |
+| `play_music` | `song`   | 歌曲（`song`）            | 是  | 追问「想听哪首歌？」 | 模板式  | 播放@{song}；播放歌曲@{song}；点播@{song}；来一首@{song}；放一首@{song}；我想听@{song}；我要听@{song}；听@{song} |
+| `next`       | 无        | —                     | —  | —          | 例句式  | 下一首；下一曲；切歌；下一首歌                                                                      |
+| `prev`       | 无        | —                     | —  | —          | 例句式  | 上一首；上一曲；上一首歌                                                                         |
+| `pause`      | 无        | —                     | —  | —          | 例句式  | 暂停；暂停播放；先暂停                                                                          |
+| `stop`       | 无        | —                     | —  | —          | 例句式  | 停止；停止播放；别放了                                                                          |
+| `volume`     | `volume` | 任意数字（`sys.anyNumber`） | 是  | 默认值 `30`   | 模板式  | 音量调到@{volume}；音量调到百分之@{volume}；把音量设成@{volume}；音量@{volume}                            |
 
-**播放歌曲（意图标识 `play_music`）**
+**三个必看提醒**：① 语料类型默认停在「例句」，带 `@{}` 的必须手动切「模板式」，否则当普通文字；② 音量参数的关联实体必须是 `sys.anyNumber`，**别选成 `song`**；③ 参数勾「必选」却既不填默认值也不配追问 → Webhook 收不到请求。大批量语料走「批量导入」（GBK、分号 CSV）。
 
-```
-播放@{song}
-播放歌曲@{song}
-点播@{song}
-来一首@{song}
-放一首@{song}
-我想听@{song}
-我要听@{song}
-听@{song}
-```
+## 2.5 训练与测试（漏掉就全白干）
 
-**下一首 / 上一首 / 暂停 / 停止**
+1. **训练**：实体页和意图页右上角都有「语音交互模型训练」，导入语料 / 实体后必须提交训练，有延迟、非立即生效；改任何语料都要重新训练
+2. **在线测试**：输入 `播放七里香`（无调用词方案）或 `我的曲库 播放七里香`（有调用词方案），不用喊「天猫精灵」，看返回是否 `RESULT_MUSIC` + 链接
+3. 返回「不支持这项功能」→ 语料没命中或模型没训练完
+4. **真机测试**：在开发者淘宝账号绑定的音箱上喊，配合天猫精灵 App 对话记录看 ASR 原文（生僻字最易识别错）；后端日志核对 `intent / query / slots`
 
-```
-下一首        上一首        暂停        停止
-下一曲        上一曲        暂停播放    停止播放
-切歌          上一首歌      先暂停      别放了
-下一首歌
-```
+## 2.6 验收对照表
 
-**音量（意图标识 `volume`）**
+| 检查项         | 期望                                                             |
+| ----------- | -------------------------------------------------------------- |
+| 在线测试「播放七里香」 | 返回 `RESULT_MUSIC`，`music[0].name` 为七里香                         |
+| 后端日志        | `intent=play_music query=七里香 slots={"song":"七里香"}`             |
+| 音频 URL      | `http://<内网IP>/api/v1/songs/<id>/play?access_token=...` 浏览器可播放 |
+| 「下一首」       | 返回 `下一首`，宿主切歌                                                  |
+| 「音量调到30」    | 返回 `音量已调到30`                                                   |
+| 认证文件        | `curl -I https://域名/.../xxxxxx.txt` 返回 200                     |
 
-```
-音量调到@{volume}
-音量调到百分之@{volume}
-把音量设成@{volume}
-音量@{volume}
-```
+## 2.7 常见坑速查
 
-多轮提示：进入技能后，未退出时再说「下一首/暂停」无需重复调用词，能直接命中对应意图。语料不要在不同意图里重复，一句话不能同时命中两个意图。
-
-## 2.6 配参数（意图详情 → 参数区）
-
-| 意图 | 参数名 | 关联实体 | 必选 | 缺失处理 |
-|---|---|---|---|---|
-| 播放歌曲 | `song` | 歌曲（自定义） | 是 | 配追问语句「想听哪首歌？」，或默认值 |
-| 音量 | `volume` | `sys.anyNumber` | 是 | 默认值 `30`，或配追问 |
-
-⚠️ 勾选「必选」却既不填默认值、也不配追问语句，会导致对话出错或 Webhook 根本收不到请求。
-
-## 2.7 配后端服务（公网回调 + 认证文件）
-
-路径：后端服务 → 服务部署 → 自建 Web Service。
-
-| 项 | 值 |
-|---|---|
-| 服务 URL | `https://你的域名/api/v1/jsplugin/aligenie-voice/callback` |
-| 请求 Header | 如需鉴权，加自定义 header（插件 `publicPaths:["/callback"]` 已免 JWT，不冲突） |
-| 回调方法 | POST（插件 `/callback` 只接受 POST，GET 返回 405） |
-
-**认证文件（最容易卡住的一步）**：
-
-1. 后端服务页下载认证文件，得到 `xxxxxx.txt`
-2. 平台用 **HEAD 方法**拉取，URL 为 `<服务根路径>/<文件名>`，必须返回文件全文且 HTTP 200
-3. 文件名必须与平台下载的一字不差（含大小写）
-4. 推荐在反向代理层直接返回该静态 txt（最简单）；或让插件 `publicPaths` 追加该 txt 路径响应
-5. 公网要求：域名需已备案；踩坑案例显示未备案域名拉不到文件，改用 `http://公网IP/路径` 反而能过
-
-**内网/公网分工**：回调必须公网（阿里云主动访问你）；音频流不用公网——插件返回的是局域网地址 `http://<宿主机内网IP>/api/v1/songs/{id}/play?access_token=...`，音箱同网段自己拉流，走内网。
-
-> `plugin.json` 已声明 `publicPaths: ["/callback"]`，宿主会放行该路径免 JWT，阿里云无需 token 就能回调；其它 API 仍受 JWT 保护（已验证不会误放行）。
-
-## 2.8 训练与测试（漏掉这步前面全白干）
-
-1. **语音交互模型训练**：实体页和意图页右上角都有「语音交互模型训练」按钮，导入语料/实体后必须提交训练，且有延迟，不是立即生效。改任何语料都要重新训练
-2. **在线测试**：直接输入 `播放七里香`（A 方案）或 `我的曲库 播放七里香`（B 方案），不用喊「天猫精灵」。看返回是否为 `RESULT_MUSIC` + 歌曲链接
-3. 返回「对不起，我暂时还不支持这项功能」→ 语料没命中或模型没训练完，检查槽位解析结果
-4. **真机测试**：开启开关，在开发者淘宝账号绑定的音箱上喊；配合天猫精灵 APP 的对话记录看 ASR 原文，专有名词/生僻字最易识别错
-5. 后端日志核对：插件会打印 `intent=... query=... slots=...`，确认歌名是否传到位
-
-## 2.9 验收对照表
-
-| 检查项 | 期望 |
-|---|---|
-| 在线测试「播放七里香」 | 返回 `RESULT_MUSIC`，`actions[0].content.music[0].name` 为七里香 |
-| 后端日志 | `intent=play_music query=七里香 slots={"song":"七里香"}` |
-| 音频 URL | `http://<内网IP>/api/v1/songs/<id>/play?access_token=...`，浏览器可播放 |
-| 「下一首」 | 返回 `下一首`，触发宿主 media-player 切歌 |
-| 「音量调到30」 | 返回 `音量已调到30` |
-| 认证文件 | `curl -I https://域名/.../xxxxxx.txt` 返回 200 |
-
-## 2.10 避坑清单（血泪版）
-
-1. 语料手写 `@{song}` 不生效 → 必须批量导入（GBK/分号 CSV）
-2. 导入后不点「语音交互模型训练」→ 模型不生效，在线测试永远答非所问
-3. 意图标识填中文「下一首」→ 虽在别名表里，但建议填 `next` 最稳
-4. 参数勾「必选」却无默认值/追问 → Webhook 收不到请求
-5. 认证文件用 GET 自测通过但平台仍失败 → 平台用 HEAD，确认 HEAD 也返回 200
-6. 域名未备案 → 平台拉不到文件，改用公网 IP
-7. 调用词撞内置技能（歌名/节目名/「播放」）→ 被截流，技能永远唤不醒
-8. 只配了回调、没配公网 → 阿里云够不到内网地址，技能无响应
-9. 音箱与宿主机不同网段 → 音频 URL 拉不到流，表现为「点了没声音」
-10. A 方案无调用词技能仅支持自有音箱，不能分享——别在需要分享他人的场景用
+1. 语料手写 `@{song}` 不生效 → 必须批量导入（GBK / 分号 CSV）
+2. 导入后不点「语音交互模型训练」→ 模型不生效
+3. 参数勾「必选」却无默认值 / 追问 → Webhook 收不到请求
+4. 认证文件 GET 自测通过但平台仍失败 → 平台用 HEAD，确认 HEAD 也返回 200
+5. 调用词撞内置技能（歌名 / 节目名 /「播放」）→ 技能永远唤不醒
+6. 音箱与宿主机不同网段 → 音频 URL 拉不到流，表现为「点了没声音」
 
 ---
 
-# 三、早期原型 ali_music（备查）
+# 三、早期原型 ali_music（可选）
 
-目录：`ali_music/` —— 纯 Python 标准库实现，零第三方依赖，Windows / Linux / NAS 均可运行。用于快速验证；长期使用建议迁到 Songloft 插件。
+目录：`ali_music/`，纯 Python 标准库、零依赖，Windows / Linux / NAS 可跑。启动 `cd ali_music && python server.py`，浏览器开 `http://<本机IP>:8090/`，音乐放进 `music/`（子目录即歌单），点「重扫曲库」。
 
-## 3.1 与 XiaoMusic 的功能差异
-
-| 能力 | XiaoMusic（小爱） | 本项目（天猫精灵） |
-|---|---|---|
-| 本地曲库扫描 + 语音搜歌点播 | 支持 | 已实现 |
-| Web 控制台 + 播放/暂停/切歌/音量 | 支持 | 已实现 |
-| 播放自己的音乐、绕开会员 | 支持 | 支持（本地 URL / DLNA 推流） |
-| 语音触发方式 | 拦截小爱协议，**原生口令**、免开发者账号 | 走**官方自定义技能**（实名 + 公网 HTTPS 回调 + 审核）或 DLNA 手动推流 |
-| 在线下载入库（yt-dlp） | 内置 | 未实现（配置预留开关） |
-| 循环/随机/收藏/多设备分组 | 支持 | 未实现 |
-
-核心目标一致，功能覆盖约 6~7 成。语音触发的便利性与免账号这点，受平台封闭性限制。
-
-## 3.2 快速开始
-
-```bash
-cd ali_music
-python server.py
-```
-
-浏览器打开 `http://<本机IP>:8090/`，把音乐文件放进 `music/` 目录（子目录即歌单），点「重扫曲库」。
-
-## 3.3 两种播放路径
-
-**路径 A：DLNA 推流（局域网，免开发者账号）**
-1. 天猫精灵 App → 我的 → 设置 → 开启 DLNA
-2. Web 控制台点「扫描音箱」→「选择」
-3. 搜索歌曲点播放，服务端把音频 URL 推给音箱（音箱需能访问 `http://<本机IP>:8090`）
-
-**路径 B：AliGenie 自定义技能（可用语音，需公网）**
-1. 天猫精灵开放平台 `https://iap.aligenie.com` 实名认证 → 创建语音技能
-2. 配置意图：`play_music`（槽位 song）、`next`、`prev`、`pause`、`stop`、`volume`（槽位 volume）
-3. 服务地址填技能 HTTPS 回调：`https://<你的域名>/aligenie`
-4. 本机用 frp / cloudflared / ngrok 把 `8090` 映射成公网 HTTPS；或在 `config.json` 填 `public_base_url` 让音频 URL 也走公网
-5. 真机测试 → 发布审核
-
-## 3.4 目录与 API
-
-```
-ali_music/
-  server.py              # HTTP 服务与路由
-  config.json            # 配置（端口/token/公网地址/技能路径）
-  web/index.html         # Web 控制台
-  core/library.py        # 曲库扫描与模糊检索
-  core/dlna.py           # SSDP 发现 + AVTransport/RenderingControl SOAP
-  core/aligenie.py       # 天猫精灵技能协议适配
-  music/                 # 放音乐文件，子目录即歌单
-```
-
-- `GET  /api/status` 状态
-- `GET  /api/tracks?q=&playlist=` 搜索/按歌单列曲
-- `GET  /api/playlists` 歌单列表
-- `POST /api/rescan` 重扫曲库
-- `GET  /api/devices` 扫描 DLNA 设备
-- `POST /api/device/select` `{location}` 选择设备
-- `POST /api/play` `{id}` 或 `{q}` 播放
-- `POST /api/transport` `{action: play|pause|stop|next|prev}`
-- `POST /api/volume` `{value: 0-100}`
-- `GET  /stream/<id>` 音频流（支持 Range）
-- `POST /aligenie` 技能回调
-
-## 3.5 安全与限制
-
-- `config.json` 的 `server.token` 留空表示不鉴权。**公网暴露前务必设置 token，并使用 HTTPS**
-- 需在真实天猫精灵 + 开启 DLNA 的环境验证推流；无真机时播放控制返回「未选择音箱」
-- 音频格式以 MP3 兼容性最好；FLAC/WAV 视固件而定
+**只在一种情况下用**：想不挂 Songloft、免开发者账号、免公网，直接把歌推给局域网音箱——原型自带 DLNA 发现与推流，插件方案没有这个能力。语音点播仍走第一章插件方案；原型协议层是早期版本，不具备 `utterance` 原话抠歌名等修复。
 
 ---
 
 # 四、不变的平台边界
 
-| 目标 | 现实可行路径 |
-|---|---|
-| 原厂天猫精灵 + 语音点歌名 | 官方技能回调（本项目），需实名 + 公网 HTTPS + 技能配置 |
-| 免公网 + 语音控制播放（开关/切歌） | HA + MQTT 智能家居技能，但**点不了歌名** |
-| 免公网 + 免账号 + 原生口令点歌名 | 天猫精灵 X1 刷机 + HA 语音卫星，型号强绑定、有变砖风险 |
+| 目标                  | 可行路径                              |
+| ------------------- | --------------------------------- |
+| 原厂天猫精灵 + 语音点歌名      | 官方技能回调（本项目），需实名 + 公网 HTTPS + 技能配置 |
+| 免公网 + 语音控制（开关 / 切歌） | HA + MQTT 智能家居技能，但点不了歌名           |
+| 免公网 + 免账号 + 原生口令点歌名 | X1 刷机 + HA 语音卫星，型号绑定、变砖风险         |
 
-天猫精灵不开放对话记录接口，第三方做不出 XiaoMusic 式的口令拦截层。网上没有可直接拿来用的成品；本项目完成度靠前，但真机语音这一公里谁都绕不开平台配置。
+天猫精灵不开放对话记录接口，做不出 XiaoMusic 式的口令拦截层；网上无现成成品。和小爱的真实差距只剩两条：① 需实名 + 公网 HTTPS 回调；② 意图命中依赖平台 NLU。歌名点播本身已对齐——靠 `utterance` 原话识别，无需穷举实体词典。
 
 ---
 
-# 五、玩客云免费公网回传方案（零月费）
+# 五、玩客云免费公网回传（零月费）
 
-语音回调需要公网 HTTPS，但**不必付费**。核心是找一个"免费 + 域名固定 + 自带 HTTPS + 支持 armv7"的穿透。结论：**SakuraFrp（樱花 FRP）免费版**，是唯一同时满足这四项的方案。
+回调需公网 HTTPS，但不必付费。结论：**SakuraFrp（樱花 FRP）免费版**——唯一同时满足「免费固定域名 + 自带 HTTPS + 支持 armv7」的方案。cloudflared 新版在 32 位会段错误、Tailscale Funnel 大陆不稳、cpolar / NATAPP 免费版域名不固定，都不如它。免费额度 10 Mbps / 2 隧道 / 5 GiB/月（签到加量），实名约 1 元一次性，之后零月费。
 
-## 5.1 为什么是 SakuraFrp
+## 5.1 网页上：注册并建隧道
 
-| 方案 | 域名固定 | 免费 HTTPS | armv7 | 判定 |
-|---|---|---|---|---|
-| **SakuraFrp 免费版** | ✅ 免费 `nyat.app` 子域名，绑定后长期不变 | ✅ 自动 HTTPS 免费证书 | ✅ 官方有 arm/v7 层 + 玩客云实机教程 | **推荐** |
-| cpolar 免费版 | ❌ 随机域名 24h 变 | ✅ | ✅ | 淘汰（域名会变，技能失效） |
-| NATAPP 免费版 | ❌ 随机域名强制更换 | ❌ 免费档无 HTTPS | ✅ | 淘汰 |
-| 花生壳免费版 | ⚠️ 1 个壳域名（1 年） | ❌ 免费档无 HTTPS | ✅ | 淘汰 |
-| cloudflared | ✅ | ✅ | ⚠️ 新版 32 位段错误，须老版本 | 不推荐 |
-| Tailscale Funnel | ✅ | ✅ | ✅ | ❌ 大陆不稳 |
-| frp 自建 | ✅ | 需自己配证书 | ✅ | 需买 VPS，不满足免费 |
+1. `natfrp.com` 注册 → 实名认证 → 进「隧道管理」
+2. 「用户中心 → 访问密钥」复制访问密钥（后面填 `NATFRP_TOKEN`）
+3. 「隧道 → 创建隧道」按下面填：
 
-关键：SakuraFrp 官方文档明确"为所有用户提供免费的 `nyat.app` 子域名和 SSL 证书"，二级前缀从词库挑、绑定隧道后长期固定，迁移隧道解析自动更新——正好绕开"免费域名会变"这个死结。
+| 项         | 填什么                                 |
+| --------- | ----------------------------------- |
+| 节点        | **非内地节点**（香港 / 海外），免备案              |
+| 类型        | `HTTPS`                             |
+| 域名        | 平台免费子域名 `<前缀>.nyat.app`（记下它，回调地址要用） |
+| 本地地址 / 端口 | `127.0.0.1` / `58091`（Songloft 端口）  |
+| 自动 HTTPS  | 开                                   |
 
-免费额度：10 Mbps、2 条隧道、5 GiB/月（每日签到可加量）。需实名认证（约 1 元，一次性，非月费）。
+1. 建好后，在隧道列表记下该隧道的 **ID**（纯数字，后面填 `NATFRP_TARGET`）
 
-## 5.2 部署步骤
+## 5.2 玩客云上：装 frpc（二选一，推荐 A）
 
-**1）注册与实名**：官网 `natfrp.com` 注册 → 完成实名认证 → 管理面板申请一个 `nyat.app` 免费子域名（前缀从词库挑，如 `我的名-myhome`）。
-
-**2）建隧道（关键：节点选择决定要不要备案）**
-- 因为用平台免费子域名、**没有自己的备案域名**，必须遵守 SakuraFrp 规则：
-  - HTTP(S) 隧道用**内地节点** → 必须有备案域名 → 走不通
-  - HTTP(S) 隧道用**非内地节点**（香港/海外） → 无需备案 → ✅ 选这个
-  - 或 TCP 隧道透 HTTP → 也必须用非内地节点
-- 隧道类型选 `HTTPS`，绑第 1 步的 `nyat.app` 子域名，本地 IP `127.0.0.1`，本地端口填 Songloft 端口（`58091`）。
-- 打开"自动 HTTPS"设为"自动"，frpc 会从服务端自动加载证书，得到 `https://<你的子域>.nyat.app` 免证书错误。
-
-**3）玩客云装 frpc（armv7）**
-```bash
-# 方式 A：官方 Docker 镜像（推荐，arm/v7 有官方层）
-docker run -d --name frpc --network host \
-  ghcr.io/natfrp/frpc:0.51.0-sakura-15.1 \
-  -f <你的访问密钥>:<隧道ID>
-
-# 方式 B：二进制 + systemd（玩客云实机教程验证过）
-wget https://qianqu.me/frp/frpc_linux_arm -O /usr/local/bin/frpc
-chmod +x /usr/local/bin/frpc
-frpc -f <你的访问密钥>:<隧道ID>    # 后台运行写 systemd 自启
-```
-Docker 若用 host 网络之外的模式，SSDP 发现音箱会失败——与 Songloft 本身的要求一致。
-
-**配套文件（已生成，在 `deploy/sakurafrp/`）**
-
-| 文件 | 作用 |
-|---|---|
-| `frpc.service` | systemd 自启单元；默认用 SakuraFrp 官方 `-f 访问密钥:隧道ID` 方式（服务端自动下发配置，无需手写配置文件），注释里附了 `-c frpc.toml` 的备选 ExecStart |
-| `frpc.env.example` | 环境变量模板；复制为 `/etc/frp/frpc.env` 填密钥与隧道 ID，权限 600，勿提交 git |
-| `frpc.toml` | 标准 frp v0.52+ 的 TOML 配置模板（公网 HTTPS → 内网 HTTP，https2http 插件）。**SakuraFrp 官方 frpc 是 0.51-sakura/INI 分支、不读 TOML，用它时走 `-f` 方式、忽略本文件** |
-
-玩客云落地命令（SakuraFrp 方式）：
+**方式 A · 二进制 + systemd（推荐，配套文件就是这套）**
 
 ```bash
+# 1) 确认架构：玩客云应输出 armv7l
+uname -m
+
+# 2) 下载 frpc：管理面板 → 软件下载 → frpc → Linux/armv7 → 复制链接
+#    若启动报 Illegal instruction，改下 arm_garbage 版
+mkdir -p -m 755 /usr/local/bin && cd /usr/local/bin
+curl -Lo frpc <复制的下载链接>
+chmod 755 frpc && frpc -v
+
+# 3) 填密钥与隧道 ID
 mkdir -p /etc/frp
 cp deploy/sakurafrp/frpc.env.example /etc/frp/frpc.env
 chmod 600 /etc/frp/frpc.env
-# 编辑 /etc/frp/frpc.env，填入 NATFRP_TOKEN 与 NATFRP_TARGET
+# 编辑 /etc/frp/frpc.env：NATFRP_TOKEN=访问密钥，NATFRP_TARGET=隧道ID
+
+# 4) 装自启服务
 cp deploy/sakurafrp/frpc.service /etc/systemd/system/frpc.service
-systemctl daemon-reload
-systemctl enable --now frpc
-systemctl status frpc
-journalctl -u frpc -f
+systemctl daemon-reload && systemctl enable --now frpc
+journalctl -u frpc -f      # 看到隧道上线日志即成功
 ```
 
-改配置后 `systemctl restart frpc`。证书由 SakuraFrp 自动 HTTPS 下发，无需在玩客云放证书文件。
+**方式 B · Docker（不想装二进制时用）**
 
-**4）技能平台回调地址**：填 `https://<你的子域>.nyat.app/api/v1/jsplugin/aligenie-voice/callback`（publicPaths 已免 JWT，阿里云能直接 POST 到）。
+```bash
+docker run -d --name frpc --network host \
+  ghcr.io/natfrp/frpc:0.51.0-sakura-15.1 -f <访问密钥>:<隧道ID>
+```
 
-## 5.3 认证文件探测（必过的一关）
+Docker 必须用 `--network host`，否则 SSDP 发现音箱失败。
 
-天猫精灵平台验证回调域名时，会用 **HEAD** 请求拉取一个指定文件名的 `.txt`，要求返回 200 且文件名一字不差。这一步和语音回调是两条独立路径，注意：
+## 5.3 配套文件 `deploy/sakurafrp/`
 
-- 认证文件要放在**域名根目录**能被返回的位置，而插件的公开路由只能挂在 `/api/v1/jsplugin/aligenie-voice/` 前缀下，**接不到根路径请求**。
-- 解决办法二选一：
-  1. 让隧道临时指向一个能返回该 txt 的静态服务（如玩客云上 `python -m http.server` 放好文件），验证通过后再切回 Songloft 端口；
-  2. 若平台支持自定义认证文件路径，直接把它指到插件的某个公开路径。
-- 用 curl 自检：`curl -I https://<你的子域>.nyat.app/<认证文件名>.txt`，返回 `HTTP/2 200` 才算通过。
+| 文件                 | 作用                                                                     |
+| ------------------ | ---------------------------------------------------------------------- |
+| `frpc.service`     | systemd 自启；默认 `frpc -f 密钥:隧道ID`（服务端下发配置，无需本地配置文件）；附 `-c frpc.toml` 备选行 |
+| `frpc.env.example` | 密钥 / 隧道 ID 模板，复制成 `/etc/frp/frpc.env`（权限 600，勿提交 git）                  |
+| `frpc.toml`        | 标准 frp v0.52+ TOML 模板；SakuraFrp 官方 frpc 不读 TOML，仅自建 frps 时才有意义         |
 
-## 5.4 不变的分工（别把音频也塞进隧道）
+## 5.4 填回调地址
 
-- **公网隧道只跑回调**：阿里云 → 隧道 → 玩客云的语音指令，数据量极小。
-- **音频走局域网**：回调返回给音箱的是 `http://192.168.x.x:58091/.../play` 内网地址，音箱自己来拉（见 1.2 节）。音频绕公网会慢且不稳，不要映射进隧道。
+`https://<你的子域>.nyat.app/api/v1/jsplugin/aligenie-voice/callback`
 
-## 5.5 边界
+## 5.5 认证文件探测（最易卡住）
 
-- 免费隧道不承诺 SLA，适合个人自用；节点偶有抖动，技能偶尔失灵属正常，重载 frpc 即可。
-- 非内地节点（香港/海外）国内访问延迟略高，但回调是小请求，实测可接受。
-- 1 元实名是一次性认证成本，不是订阅费；之后零月费。
-- 若哪天要求 24 小时高可靠，再升级 frp 自建（几元/月 VPS）或 cpolar 固定域名，链路不变、只换入口。
+平台用 **HEAD** 拉指定 `.txt`，要求 200 且文件名一字不差。插件路由挂在 `/api/v1/jsplugin/aligenie-voice/` 前缀下，**接不到域名根路径**。做法：
+
+1. 后端服务页下载认证文件 `xxxxxx.txt`
+2. 临时把隧道本地端口指到能返回该 txt 的静态服务：把 txt 放进某目录，`cd 该目录 && python -m http.server 58091`；或在反向代理层直接返回该静态文件
+3. 自检 `curl -I https://<子域>.nyat.app/<文件名>.txt` → `HTTP/2 200`
+4. 平台验证通过后，把隧道端口改回 `58091`（Songloft）
+
+## 5.6 分工与边界
+
+- 公网隧道只跑回调；音频走局域网（返回 `http://192.168.x.x:58091/.../play`），不要映射进隧道
+- 免费隧道无 SLA，偶有抖动，重载 frpc 即可；非内地节点延迟略高但回调是小请求

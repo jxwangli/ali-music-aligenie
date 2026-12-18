@@ -41,9 +41,10 @@ t('回调完整路径 = /api/v1/jsplugin/aligenie-voice/callback',
   callbackUrl === '/api/v1/jsplugin/aligenie-voice/callback');
 t('阿里云 POST /callback 命中免JWT', isPublicPath(callbackUrl, prefixes));
 t('/callback/ 子路径同样免JWT', isPublicPath(callbackUrl + '/', prefixes));
+t('Web 配置页 /setup 免JWT（浏览器可直接打开）', isPublicPath('/api/v1/jsplugin/aligenie-voice/setup', prefixes));
 t('其它插件路径不误放行', !isPublicPath('/api/v1/jsplugin/other-plugin/callback', prefixes));
 t('普通 API 仍需 JWT', !isPublicPath('/api/v1/songs/1/play', prefixes));
-t('/config 配置路由需 JWT（不因回调豁免而敞开）', !isPublicPath('/api/v1/jsplugin/aligenie-voice/config', prefixes));
+t('/config 配置路由需 JWT（页面可打开但保存必须带 token）', !isPublicPath('/api/v1/jsplugin/aligenie-voice/config', prefixes));
 
 console.log('\n=== 结果：' + pass + ' PASS / ' + fail + ' FAIL ===');
 console.log('\n阿里云技能回调地址应填：');

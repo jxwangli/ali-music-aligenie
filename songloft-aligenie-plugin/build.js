@@ -12,17 +12,19 @@ const ROOT = __dirname;
 const DIST = path.join(ROOT, 'dist');
 const MANIFEST = path.join(ROOT, 'plugin.json');
 const MAIN = path.join(ROOT, 'main.js');
+const STATIC_INDEX = path.join(ROOT, 'static', 'index.html');
 
 function sha256(buf) { return crypto.createHash('sha256').update(buf).digest('hex'); }
 
 // canonical zipHash：除 plugin.json 外所有文件，按 posix 路径升序，
 // 每个文件写 path + "\n" + sha256(content) + "\n"，最后对拼接串 sha256。
+// files: [{ src: 磁盘路径, name: zip 内相对路径 }]
 function computeZipHash(files) {
   const entries = [];
   for (const f of files) {
-    const rel = path.basename(f);
+    const rel = f.name.replace(/\\/g, '/');
     if (rel === 'plugin.json') continue;
-    entries.push({ path: rel, hash: sha256(fs.readFileSync(f)) });
+    entries.push({ path: rel, hash: sha256(fs.readFileSync(f.src)) });
   }
   entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   const h = crypto.createHash('sha256');
@@ -106,10 +108,15 @@ function writeZip(zipPath, files) {
 
 function main() {
   if (!fs.existsSync(MAIN)) throw new Error('main.js not found at plugin root');
+  if (!fs.existsSync(STATIC_INDEX)) throw new Error('static/index.html not found');
   if (!fs.existsSync(DIST)) fs.mkdirSync(DIST, { recursive: true });
 
+  const packFiles = [
+    { src: MAIN, name: 'main.js' },
+    { src: STATIC_INDEX, name: 'static/index.html' }
+  ];
   const entryHash = sha256(fs.readFileSync(MAIN));
-  const zipHash = computeZipHash([MAIN]); // 当前只有 main.js（除 plugin.json 外）
+  const zipHash = computeZipHash(packFiles); // 除 plugin.json 外：main.js + static/index.html
 
   const manifest = JSON.parse(fs.readFileSync(MANIFEST, 'utf8'));
   manifest.entryHash = entryHash;
@@ -117,12 +124,11 @@ function main() {
   const manifestStr = JSON.stringify(manifest, null, 2) + '\n';
   fs.writeFileSync(MANIFEST, manifestStr, 'utf8');
 
-  // 打包：plugin.json（已回填 hash）+ main.js，文件在 zip 根级
+  // 打包：plugin.json（已回填 hash）+ main.js + static/index.html
   const zipPath = path.join(DIST, 'aligenie-voice.jsplugin.zip');
   writeZip(zipPath, [
-    { src: MANIFEST, name: 'plugin.json' },
-    { src: MAIN, name: 'main.js' }
-  ]);
+    { src: MANIFEST, name: 'plugin.json' }
+  ].concat(packFiles));
 
   console.log('entryHash = ' + entryHash);
   console.log('zipHash   = ' + zipHash);

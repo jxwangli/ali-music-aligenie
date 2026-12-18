@@ -1,18 +1,18 @@
 {
   "name": "天猫精灵语音点播",
-  "version": "2026.12.17.1",
-  "description": "AliGenie 自定义技能回调 -> Songloft 曲库语音点播。本地未命中时照搬小爱语音助手链路走 LXMusic 在线搜歌+remote 入库；回调路由经 publicPaths 免 JWT，返回局域网可直连的音频 URL 给音箱拉流。",
+  "version": "2026.12.18.10",
+  "description": "AliGenie 自定义技能回调 -> Songloft 曲库语音点播。播全网歌时在配置页一键检测已安装音源（LXMusic/yt-dlp），自动加入 topone 搜索源；按序命中，自动识别 source_data/url 并 remote 入库。宿主托管 static 配置页支持插件内点选保存、免手填 token；回调经 publicPaths 免 JWT，返回局域网可直连的音频 URL 给音箱拉流。",
   "author": "WorkBuddy",
   "entryPath": "aligenie-voice",
   "main": "main.js",
   "minHostVersion": "2.13.0",
   "permissions": [
-    "songs.read",
-    "net"
+    "songs.read"
   ],
   "publicPaths": [
-    "/callback"
+    "/callback",
+    "/setup"
   ],
-  "entryHash": "3598bcdea6c5cbda4512368188fa0ab7233cf3e0aa7251cddb0b18e3f2f38b20",
-  "zipHash": "09215f5cc8acd53d1668042ae415dbf2e2cc8d1e9df8b217c2294f655d56cd57"
+  "entryHash": "b3efaeaf7e5003cc77bd34418069a34e1669a78bf3ddad9e48bb86569de76472",
+  "zipHash": "f2451f5cf2eaa5b3cdafc03897e0ac99d58d9d9854f789f72da19d8653f956e1"
 }

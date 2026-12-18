@@ -40,7 +40,14 @@
     if (Array.isArray(raw)) {
       for (var i = 0; i < raw.length; i++) {
         var it = raw[i];
-        if (it && typeof it === "object") out[String(it.name || "")] = String(it.value == null ? "" : it.value);
+        if (!it || typeof it !== "object") continue;
+        // 官方 slotEntities: { intentParameterName, standardValue, originalValue, slotName }
+        // 兼容旧格式: { name, value }
+        var key = it.intentParameterName || it.name || it.slotName || "";
+        var val = it.standardValue != null ? it.standardValue
+          : (it.originalValue != null ? it.originalValue
+          : (it.value != null ? it.value : ""));
+        if (key) out[String(key)] = String(val);
       }
     } else if (typeof raw === "object") {
       for (var k in raw) {
@@ -54,11 +61,12 @@
 
   function collectSlots(req) {
     var merged = {};
-    var a = parseSlots(req.slots);
-    for (var k in a) merged[k] = a[k];
-    var intent = req.intent || {};
-    var b = parseSlots(intent.slots);
-    for (var k2 in b) merged[k2] = b[k2];
+    // 官方真实回调字段：slotEntities（顶层）；兼容 slots / intent.slots
+    var sources = [req.slotEntities, req.slots, (req.intent || {}).slots];
+    for (var s = 0; s < sources.length; s++) {
+      var parsed = parseSlots(sources[s]);
+      for (var k in parsed) merged[k] = parsed[k];
+    }
     return merged;
   }
 
@@ -81,13 +89,24 @@
     return "";
   }
 
+  // 从原话里抠歌名：支持唤醒词/调用词前缀 + 任意动词短语。
+  // 核心思路：优先取"动词后面的内容"，而不是只剥离固定前缀——
+  // 这样即使原话是「天猫精灵 我的曲库 播放七里香」也能拿到「七里香」。
   function cleanQuery(q) {
     var s = String(q || "").trim();
-    // 去掉常见前缀与标点，保留核心歌名/歌手
-    s = s.replace(/^(请)?(帮我|给我)?(播放|点播|来一首|放一首|我想听|我要听|听)/, "");
-    s = s.replace(/^播放歌曲/, "");
-    s = s.replace(/^(一首|一首歌|歌曲|音乐)/, "");
+    // 1) 去唤醒词
+    s = s.replace(/^(天猫精灵|小爱同学|你好.?精灵)[，,。\s]*/, "");
+    // 2) 动词锚点：取第一个播放类动词之后的内容（调用词前缀自然被丢掉）。
+    //    只取第一个、不取最后一个——否则以动词字开头的歌名会被吃掉
+    //    （「我想听听海」取最后一个「听」→「海」，错误；取第一个→「听海」，正确）。
+    var verbs = /(播放歌曲|播放音乐|点播|播放|来一首|放一首|我想听|我要听|听一首|听歌|听|放)/;
+    var m = verbs.exec(s);
+    if (m) s = s.slice(m.index + m[0].length);
+    // 3) 去掉残留的调用词/量词/连接词（若动词前有独立调用词且动词未命中）
+    s = s.replace(/^(我的曲库|本地音乐|私人歌单|小曲库|家藏音乐|我的音乐|一首歌|一首|歌曲|音乐)/, "");
+    // 4) 去尾部标点与语气词
     s = s.replace(/[，。！？、,.!?"'“”‘’\s]+$/g, "").trim();
+    s = s.replace(/(吧|呀|啊|哦|呗)$/, "").trim();
     return s;
   }
 
@@ -130,46 +149,141 @@
     var data = (r && typeof r.json === 'function') ? await r.json() : (t ? JSON.parse(t) : {});
     return { ok: !r || r.status == null || (r.status >= 200 && r.status < 300), data: data || {} };
   }
-  async function hpost(ctx, url, bodyObj) {
-    var init = { method: 'POST', headers: ctx.hostHeaders, body: JSON.stringify(bodyObj) };
+  async function hpost(ctx, url, bodyObj, extraHeaders) {
+    var headers = Object.assign({}, ctx.hostHeaders, extraHeaders || {});
+    var init = { method: 'POST', headers: headers, body: JSON.stringify(bodyObj) };
     var r = await ctx.fetch(url, init);
     var data = (r && typeof r.json === 'function') ? await r.json()
       : (r && r.body ? JSON.parse(r.body) : {});
     return { ok: !r || r.status == null || (r.status >= 200 && r.status < 300), data: data || {} };
   }
 
-  // 在线搜歌（LXMusic 引擎，走 jsplugin 跨插件路由）
-  async function onlineSearch(ctx, keyword, limit) {
-    var data = await hpost(ctx, ctx.host + '/api/v1/jsplugin/lxmusic/api/search', {
-      keyword: keyword, source_id: ctx.cfg.onlineSource || 'wy', type: 'song', page: 1
-    });
-    var list = (data.data && data.data.data && data.data.data.list) || [];
-    if (!list.length) return [];
-    return list.slice(0, limit || 1).map(function (item) {
+  // ---------- 在线搜歌：统一搜索源（只有一个引擎） ----------
+  // 用户只维护一份搜索源列表：onlineSources = [{id,name,url,token,enabled}]。
+  // 每条源都按官方 topone 契约调用；返回结果带 source_data 就 plugin 入库，
+  // 带 url 就直链入库。旧配置里的 lxmusic/ytdlp/custom 在加载时迁移成一条默认源，
+  // 不再作为用户可见的“在线引擎”。
+
+  // 统一的搜索结果归一化：兼容 {results} / {data.list} / {data:{...}} / 直接数组 / 带 url 的单条
+  function normalizeResults(data, keyword) {
+    var d = data || {};
+    var list = d.results || (d.data && d.data.list) || (Array.isArray(d) ? d : null);
+    if (!list) {
+      // 单条对象（lx-bridge / ytdlp topone：{code,msg,data:{...}} 或 {url,title,...}）
+      var one = (d.data && typeof d.data === 'object' && !Array.isArray(d.data)) ? d.data : d;
+      if (one && (one.url || one.title || one.name || one.source_data)) list = [one];
+    }
+    if (!Array.isArray(list) || !list.length) return [];
+    return list.map(function (item) {
       return {
         title: item.title || item.name || keyword,
-        artist: item.singer || item.artist || '',
+        artist: item.artist || item.singer || '',
         album: item.album || '',
         cover_url: item.cover_url || item.artwork || item.pic || '',
         duration: Number(item.duration) || 0,
-        quality: pickQuality(item, ctx.cfg.onlineQuality || '320k'),
-        _raw: item
+        quality: item.quality || pickQuality(item, ''),
+        source_data: item.source_data || null,   // 宿主解析直链的凭证（对象/字符串）
+        url: item.url || '',                     // 纯直链（ytdlp / 自建服务 / lx-bridge）
+        plugin_entry_path: item.plugin_entry_path || item.pluginEntryPath || '' // 官方 topone 直接给出入库插件标识
       };
     });
   }
 
+  // 按官方 topone 返回结果自动决定入库形态：有 source_data 走 plugin，有 url 走直链。
+  function importModeFor(picked) {
+    if (picked) {
+      if (picked.source_data) return 'plugin';
+      if (picked.url) return 'url';
+    }
+    return 'plugin';
+  }
+
+  // 统一搜索源配置结构：id / name / url / token / enabled
+  function normalizeSources(raw) {
+    if (!Array.isArray(raw)) return [];
+    return raw.filter(function (s) {
+      return s && typeof s === 'object' && (s.url || '').trim();
+    }).map(function (s, i) {
+      return {
+        id: String(s.id || ('src_' + (i + 1))),
+        name: String(s.name || s.id || ('源' + (i + 1))),
+        url: String(s.url).trim(),
+        token: String(s.token || '').trim(),
+        enabled: s.enabled !== false,
+        pluginPath: String(s.pluginPath || '').trim()
+      };
+    });
+  }
+
+  // 当前生效的搜索源列表（顺序=优先级）。只有一个来源：本插件配置。
+  function activeSources(ctx) {
+    return (ctx.cfg.onlineSources || []).filter(function (s) {
+      return s && s.enabled !== false && (s.url || '').trim();
+    });
+  }
+
+  // 官方 topone 契约：POST {keyword, quality, source_id?, page?, page_size?} -> {code,msg,data}
+  // 第一次带 X-Songloft-Resolve-Url:false（优先拿 source_data）；若源不支持、返回空，
+  // 再不带该头重试一次拿直链。这样用户不需要选“入库模式”。
+  function sourceHeaders(ctx, source, preferSourceData) {
+    var headers = Object.assign({}, ctx.hostHeaders, { 'X-Fetch-Timeout-Ms': '6000' });
+    if (preferSourceData) headers['X-Songloft-Resolve-Url'] = 'false';
+    var token = String((source && source.token) || '').trim();
+    if (token) headers.Authorization = token.indexOf('Bearer ') === 0 ? token : 'Bearer ' + token;
+    return headers;
+  }
+
+  async function searchOne(ctx, source, keyword, limit, preferSourceData) {
+    var url = String(source.url || '').trim();
+    if (!url) return [];
+    if (url.charAt(0) === '/') url = ctx.host + url;
+    var body = {
+      keyword: keyword,
+      quality: ctx.cfg.onlineQuality || '320k',
+      source_id: ctx.cfg.onlineSource || 'wy',
+      page: 1,
+      page_size: limit || 1
+    };
+    var data = await hpost(ctx, url, body, sourceHeaders(ctx, source, preferSourceData));
+    return normalizeResults(data.data, keyword);
+  }
+
+  async function onlineSearch(ctx, keyword, limit) {
+    var sources = activeSources(ctx);
+    for (var i = 0; i < sources.length; i++) {
+      var list = await searchOne(ctx, sources[i], keyword, limit, true);
+      if (!list.length) list = await searchOne(ctx, sources[i], keyword, limit, false);
+      if (list.length) return list.slice(0, limit || 1);
+    }
+    return [];
+  }
+
   // 把在线曲目注册为宿主 remote 歌曲，返回带 id 的曲目（播放走宿主 /play，自带 Range）
+  // 两种入库形态（Songloft RemoteSongInput 二选一，已核实源码）：
+  //   plugin 模式 —— plugin_entry_path + source_data（宿主按 source_data 调插件解析直链）
+  //   url 模式    —— 纯 url 直链（宿主直接拉流 + 透明缓存，零插件）
   async function importRemote(ctx, picked) {
     var payload = picked.map(function (s) {
-      return {
+      var base = {
         title: s.title, artist: s.artist, album: s.album,
-        cover_url: s.cover_url, duration: s.duration,
-        url: '', // remote 曲目 URL 由宿主按 source_data 重解析，此处留空
-        dedup_key: (ctx.cfg.onlineSource || 'wy') + ':' + (s._raw && (s._raw.id || s._raw.songid) || s.title),
-        plugin_entry_path: 'lxmusic',
-        source_data: JSON.stringify(s._raw || {}),
-        type: 'remote'
+        cover_url: s.cover_url, duration: s.duration
       };
+      var mode = importModeFor(s);
+      if (mode === 'url') {
+        // 纯直链入库：不填 plugin_entry_path / source_data，宿主直接拉 url
+        base.url = s.url;
+        base.dedup_key = ':' + (s.url || s.title);
+        return base;
+      }
+      // plugin 模式：source_data 原样透传，稳定 id 来自 songmid/musicId/hash/copyrightId
+      var sd = s.source_data || {};
+      var stable = sd.songInfo && (sd.songInfo.songmid || sd.songInfo.musicId ||
+        sd.songInfo.hash || sd.songInfo.copyrightId) || sd.id || s.title;
+      base.dedup_key = ':' + stable;
+      // 官方 topone 结果自带 plugin_entry_path；兼容旧配置里迁移过来的 pluginPath
+      base.plugin_entry_path = s.plugin_entry_path || s.pluginPath || ctx.cfg.onlinePluginPath || 'songloft';
+      base.source_data = typeof sd === 'string' ? sd : JSON.stringify(sd);
+      return base;
     });
     var res = await hpost(ctx, ctx.host + '/api/v1/songs/remote', payload);
     var songs = (res.data && res.data.songs) || [];
@@ -300,7 +414,6 @@
       body: text
     };
   }
-
   // ---------- 默认 transport：通过宿主 media-players API 控制播放 ----------
   async function defaultTransport(action, value, ctx) {
     var sf = ctx.songloft;
@@ -370,14 +483,37 @@
     };
   }
 
+  // 旧配置没有 onlineSources 时，把原先的 provider/path 转成一条默认搜索源。
+  // 只做一次性兼容迁移：对外不再有“在线引擎”概念。
+  function legacySources(saved) {
+    if (Array.isArray(saved.onlineSources)) return normalizeSources(saved.onlineSources);
+    var provider = String(saved.onlineProvider || 'lxmusic');
+    var path = String(saved.onlineSearchPath || '').trim();
+    if (provider === 'ytdlp') {
+      return [{ id: 'legacy_ytdlp', name: 'yt-dlp（兼容旧配置）',
+        url: path || '/api/v1/jsplugin/ytdlp/api/search/topone', token: '', enabled: true, pluginPath: '' }];
+    }
+    if (provider === 'custom' && path) {
+      return [{ id: 'legacy_custom', name: '自定义源（兼容旧配置）',
+        url: path, token: '', enabled: true, pluginPath: String(saved.onlinePluginPath || '').trim() }];
+    }
+    if (provider === 'lxmusic' || !saved.onlineProvider) {
+      return [{ id: 'legacy_lxmusic', name: 'LXMusic（兼容旧配置）',
+        url: '/api/v1/jsplugin/lxmusic/api/search', token: '', enabled: true, pluginPath: 'lxmusic' }];
+    }
+    // 旧 miot 模式无法静态还原（它依赖另一个插件的运行态配置），留空让用户在页面里重新加源。
+    return [];
+  }
+
   // ---------- Songloft 生命周期（运行时全局 songloft 由宿主注入） ----------
   var _handler = null;
 
   async function onInit() {
-    // 在线搜歌兜底默认关闭，需显式开启（依赖 LXMusic 插件已安装并登录）
+    // 在线搜歌兜底默认关闭，需显式开启；只有一份搜索源列表，没有 provider 选项。
     var cfg = {
       defaultReply: "好的", notFoundReply: "没有找到这首歌",
-      enableOnlineSearch: false, onlineSource: "wy", onlineQuality: "320k"
+      enableOnlineSearch: false, onlineSource: "wy", onlineQuality: "320k",
+      onlineSources: []
     };
     try {
       var saved = await songloft.storage.get("config");
@@ -388,10 +524,12 @@
         if (typeof saved.enableOnlineSearch === "boolean") cfg.enableOnlineSearch = saved.enableOnlineSearch;
         if (saved.onlineSource) cfg.onlineSource = saved.onlineSource;
         if (saved.onlineQuality) cfg.onlineQuality = saved.onlineQuality;
+        if (saved.onlinePluginPath) cfg.onlinePluginPath = saved.onlinePluginPath;
+        cfg.onlineSources = legacySources(saved);
       }
     } catch (e) {}
     _handler = createHandler(songloft, cfg);
-    songloft.log.info("aligenie-voice init ok; callback=/api/v1/jsplugin/aligenie-voice/callback");
+    songloft.log.info("aligenie-voice init ok; sources=" + cfg.onlineSources.length + "; callback=/api/v1/jsplugin/aligenie-voice/callback");
   }
 
   function onDeinit() {
@@ -409,13 +547,100 @@
     if (p === "/health") {
       return jsonRes({ ok: true, plugin: "aligenie-voice", ready: !!_handler });
     }
+    if (p === "/setup") {
+      if (method !== "GET") return textRes("GET required", 405);
+      // 配置页由宿主托管的 static/index.html 提供（从客户端插件管理进入，
+      // 宿主注入 SongloftPlugin，免手填 token）。旧 /setup 链接重定向过去。
+      return {
+        statusCode: 302,
+        headers: { "Location": "/api/v1/jsplugin/aligenie-voice/static/", "Cache-Control": "no-store" },
+        body: ""
+      };
+    }
+    // 自动检测常见音源插件：能按 topone 搜到歌就认为是可用源。
+    // 只探测固定候选路径，不暴露宿主 token，不写入配置，返回给页面点选添加。
+    if (p === "/search-providers/detect") {
+      if (method !== "POST") return textRes("POST required", 405);
+      var dbody = {};
+      if (req.body && String(req.body).trim()) {
+        try {
+          dbody = typeof req.body === "string" ? JSON.parse(req.body) : JSON.parse(String(req.body));
+        } catch (e) {
+          return jsonRes({ success: false, error: "invalid json" }, 400);
+        }
+      }
+      var keyword = String(dbody.keyword || "晴天").trim() || "晴天";
+      var ctxD = (_handler && _handler.ctx) || {};
+      if (typeof ctxD.ensureHost === "function") await ctxD.ensureHost();
+      var candidates = [
+        { id: "lxmusic", name: "LXMusic", url: "/api/v1/jsplugin/lxmusic/api/search", pluginPath: "lxmusic" },
+        { id: "ytdlp", name: "yt-dlp", url: "/api/v1/jsplugin/ytdlp/api/search/topone", pluginPath: "" }
+      ];
+      var detected = [];
+      for (var di = 0; di < candidates.length; di++) {
+        var cand = candidates[di];
+        try {
+          var dlist = await searchOne(ctxD, cand, keyword, 1, true);
+          if (!dlist.length) dlist = await searchOne(ctxD, cand, keyword, 1, false);
+          if (dlist.length) {
+            detected.push({
+              id: "detected_" + cand.id,
+              name: cand.name,
+              url: cand.url,
+              token: "",
+              enabled: true,
+              pluginPath: cand.pluginPath,
+              count: dlist.length,
+              first: { title: dlist[0].title, artist: dlist[0].artist }
+            });
+          }
+        } catch (e) {}
+      }
+      return jsonRes({ success: true, data: { sources: detected } });
+    }
+
+    // 单源测试：不暴露宿主 token，只回命中数量与首条元数据
+    if (p === "/search-providers/test") {
+      if (method !== "POST") return textRes("POST required", 405);
+      var tbody;
+      try {
+        tbody = typeof req.body === "string" ? JSON.parse(req.body) : JSON.parse(String(req.body));
+      } catch (e) {
+        return jsonRes({ success: false, error: "invalid json" }, 400);
+      }
+      var cfgT = (_handler && _handler.ctx.cfg) || {};
+      var found = null;
+      var sid = String(tbody.source_id || "");
+      if (sid) {
+        var arr = cfgT.onlineSources || [];
+        for (var ti = 0; ti < arr.length; ti++) {
+          if (arr[ti].id === sid) { found = arr[ti]; break; }
+        }
+      }
+      var turl = String(tbody.url || (found && found.url) || "").trim();
+      if (!turl) return jsonRes({ success: false, error: "缺少搜索源 url" }, 400);
+      var sourceT = {
+        url: turl,
+        token: String(tbody.token || (found && found.token) || "").trim(),
+        pluginPath: found && found.pluginPath || ""
+      };
+      var keyword = String(tbody.keyword || "测试").trim();
+      var ctxT = (_handler && _handler.ctx) || {};
+      if (typeof ctxT.ensureHost === "function") await ctxT.ensureHost();
+      var results = await searchOne(ctxT, sourceT, keyword, 1, true);
+      if (!results.length) results = await searchOne(ctxT, sourceT, keyword, 1, false);
+      return jsonRes({
+        success: true,
+        data: { count: results.length, first: results[0] || null }
+      });
+    }
     if (p === "/config") {
       if (method === "GET") {
         var c = (_handler && _handler.ctx.cfg) || {};
         return jsonRes({
           enableOnlineSearch: !!c.enableOnlineSearch,
-          onlineSource: c.onlineSource || "wy",
           onlineQuality: c.onlineQuality || "320k",
+          onlineSources: c.onlineSources || [],
           notFoundReply: c.notFoundReply || "没有找到这首歌"
         });
       }
@@ -429,14 +654,15 @@
         try {
           var cfgNow = (_handler && _handler.ctx.cfg) || {};
           if (typeof patch.enableOnlineSearch === "boolean") cfgNow.enableOnlineSearch = patch.enableOnlineSearch;
-          if (patch.onlineSource) cfgNow.onlineSource = String(patch.onlineSource);
           if (patch.onlineQuality) cfgNow.onlineQuality = String(patch.onlineQuality);
           if (patch.notFoundReply) cfgNow.notFoundReply = String(patch.notFoundReply);
+          if (Array.isArray(patch.onlineSources)) cfgNow.onlineSources = normalizeSources(patch.onlineSources);
           await songloft.storage.set("config", cfgNow);
           return jsonRes({ success: true, config: {
             enableOnlineSearch: !!cfgNow.enableOnlineSearch,
-            onlineSource: cfgNow.onlineSource || "wy",
-            onlineQuality: cfgNow.onlineQuality || "320k"
+            onlineQuality: cfgNow.onlineQuality || "320k",
+            onlineSources: cfgNow.onlineSources || [],
+            notFoundReply: cfgNow.notFoundReply || "没有找到这首歌"
           } });
         } catch (e) {
           return jsonRes({ success: false, error: String(e) }, 500);
