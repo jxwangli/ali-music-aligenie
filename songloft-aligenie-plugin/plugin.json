@@ -1,6 +1,6 @@
 {
   "name": "天猫精灵语音点播",
-  "version": "2026.12.18.10",
+  "version": "2026.12.18.11",
   "description": "AliGenie 自定义技能回调 -> Songloft 曲库语音点播。播全网歌时在配置页一键检测已安装音源（LXMusic/yt-dlp），自动加入 topone 搜索源；按序命中，自动识别 source_data/url 并 remote 入库。宿主托管 static 配置页支持插件内点选保存、免手填 token；回调经 publicPaths 免 JWT，返回局域网可直连的音频 URL 给音箱拉流。",
   "author": "WorkBuddy",
   "entryPath": "aligenie-voice",
@@ -14,5 +14,5 @@
     "/setup"
   ],
   "entryHash": "b3efaeaf7e5003cc77bd34418069a34e1669a78bf3ddad9e48bb86569de76472",
-  "zipHash": "f2451f5cf2eaa5b3cdafc03897e0ac99d58d9d9854f789f72da19d8653f956e1"
+  "zipHash": "95b998e40439a7c0837c02cc1f02833e27b9433d76d0e40a7a3ff0a60375f08c"
 }

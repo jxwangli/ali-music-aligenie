@@ -535,6 +535,7 @@ function req(method, path, body) {
     assert.ok(pageHtml.indexOf('在线引擎') < 0, '不应再出现“在线引擎”文字');
     assert.ok(pageHtml.indexOf('全网搜歌接口') >= 0, '只保留全网搜歌接口概念');
     assert.ok(pageHtml.indexOf('自动检测已安装音源') >= 0, '提供一键检测按钮');
+    assert.ok(pageHtml.indexOf('服务器地址') >= 0 && pageHtml.indexOf('https://你的域名/api/v1/jsplugin/aligenie-voice/callback') >= 0, '提示完整服务器 URL');
     assert.ok(pageHtml.indexOf('不用手填地址') >= 0, '明确无需手填常用源地址');
     assert.ok(pageHtml.indexOf('/api/v1/jsplugin/aligenie-voice/search-providers/detect') >= 0, '指向自动检测端点');
   });
